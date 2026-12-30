@@ -171,18 +171,27 @@ struct ReaderView: View {
             if isAutoPaging {
                 VStack {
                     Spacer()
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         Label("自动翻页中（每 \(Int(settings.autoPageInterval)) 秒）", systemImage: "play.circle.fill")
                             .font(.caption.weight(.semibold))
                         Button("停止") { stopAutoPaging() }
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.red)
+                            .frame(minWidth: 48, minHeight: 44)
+                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
+                    .padding(.leading, 16)
+                    .padding(.trailing, 8)
+                    .background {
+                        Capsule(style: .continuous)
+                            .fill(Color.black.opacity(0.001))
+                            .onTapGesture {}
+                    }
                     .liquidGlassCapsule(variant: .regular)
-                    .padding(.bottom, showHUD ? 224 : 30)
+                    .padding(.bottom, showHUD ? 228 : 30)
                 }
+                .zIndex(15)
             }
 
             if tts.isSpeaking {
@@ -190,8 +199,9 @@ struct ReaderView: View {
                     Spacer()
                     ttsFloatingBar
                         .padding(.horizontal, 16)
-                        .padding(.bottom, showHUD ? 224 : 28)
+                        .padding(.bottom, showHUD ? 228 : 28)
                 }
+                .zIndex(16)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -206,14 +216,17 @@ struct ReaderView: View {
                     Spacer()
                 }
                 .allowsHitTesting(false)
+                .zIndex(30)
                 .transition(.opacity)
             }
 
             if showHUD {
-                ZStack {
-                    // HUD 弹出时铺设全屏透明拦截层：点击空白阅读区仅收起菜单，绝不穿透到底层触发翻页
+                VStack(spacing: 0) {
+                    topGlassHUD
+
+                    // 严格仅覆盖顶部与底部 HUD 之间的中间阅读空白区，绝不垫在任何控件下方，也不与按钮/滑杆竞争手势
                     Color.black.opacity(0.001)
-                        .ignoresSafeArea()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             guard !isScrubbingChapter else { return }
@@ -222,20 +235,18 @@ struct ReaderView: View {
                             }
                         }
 
-                    VStack(spacing: 0) {
-                        topGlassHUD
-                        Spacer(minLength: 24)
-                        if isScrubbingChapter,
-                           let targetIdx = scrubbingChapterIndex,
-                           chapters.indices.contains(targetIdx) {
-                            scrubPreviewBanner(index: targetIdx, chapter: chapters[targetIdx])
-                                .padding(.horizontal, 20)
-                                .padding(.bottom, 14)
-                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                        }
-                        bottomGlassHUD
+                    if isScrubbingChapter,
+                       let targetIdx = scrubbingChapterIndex,
+                       chapters.indices.contains(targetIdx) {
+                        scrubPreviewBanner(index: targetIdx, chapter: chapters[targetIdx])
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 14)
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
+
+                    bottomGlassHUD
                 }
+                .zIndex(20)
                 .transition(.opacity)
             }
 
@@ -412,8 +423,10 @@ struct ReaderView: View {
                     .padding(.trailing, CGFloat(settings.marginRight))
                     .padding(.bottom, CGFloat(settings.marginBottom))
                 }
+                .scrollDisabled(showHUD)
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    guard ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD) else { return }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
                 }
                 .onChange(of: displayedChapterIndex) { _, _ in
@@ -441,6 +454,7 @@ struct ReaderView: View {
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
+                isInteractionEnabled: ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD),
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
@@ -459,6 +473,7 @@ struct ReaderView: View {
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
+                isInteractionEnabled: ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD),
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
@@ -480,6 +495,7 @@ struct ReaderView: View {
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
+                isInteractionEnabled: ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD),
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
@@ -495,7 +511,7 @@ struct ReaderView: View {
     // MARK: - 功能层 Liquid Glass 顶部与底部 HUD
 
     private var topGlassHUD: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 2) {
             Button {
                 stopAutoPaging()
                 tts.stop()
@@ -504,10 +520,12 @@ struct ReaderView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.headline)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                     .liquidGlassCapsule(variant: .regular)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
             .accessibilityLabel("返回书架")
 
             VStack(alignment: .leading, spacing: 2) {
@@ -519,36 +537,43 @@ struct ReaderView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
+            .padding(.horizontal, 4)
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button { showBookSearch = true } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.subheadline)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                     .liquidGlassCapsule(variant: .regular)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
             .accessibilityLabel("全文搜索")
 
             if !book.isLocal {
                 Button { showChangeSource = true } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 38, height: 38)
+                        .frame(width: 36, height: 36)
                         .liquidGlassCapsule(variant: .regular)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
                 .accessibilityLabel("切换书源")
             }
 
             Button { showAddBookmarkAlert = true } label: {
                 Image(systemName: "bookmark.fill")
                     .font(.subheadline)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                     .liquidGlassCapsule(variant: .regular)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
             .accessibilityLabel("添加书签")
 
             Menu {
@@ -587,18 +612,22 @@ struct ReaderView: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                     .liquidGlassCapsule(variant: .regular)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
             .accessibilityLabel("更多阅读操作")
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background {
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(Color.black.opacity(0.001))
+                .onTapGesture {}
+        }
         .foregroundStyle(.primary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
         .liquidGlassSurface(variant: .regular, cornerRadius: 26, padding: 0)
-        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .onTapGesture {}
         .padding(.horizontal, 16)
         .padding(.top, 10)
     }
@@ -655,7 +684,7 @@ struct ReaderView: View {
                                 .font(.caption.weight(.semibold))
                         }
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
+                        .frame(minWidth: 74, minHeight: 44)
                         .background(Color(.tertiarySystemFill).opacity(0.65), in: Capsule())
                         .contentShape(Capsule())
                     }
@@ -669,12 +698,7 @@ struct ReaderView: View {
                             get: { Double(scrubbingChapterIndex ?? displayedChapterIndex) },
                             set: { newVal in
                                 let clamped = min(max(Int(round(newVal)), 0), max(chapters.count - 1, 0))
-                                if isScrubbingChapter {
-                                    scrubbingChapterIndex = clamped
-                                } else {
-                                    // 防单点轨道误触：非主动拖动时先进入预览态，待 editing 结束且目标变化再校验
-                                    scrubbingChapterIndex = clamped
-                                }
+                                scrubbingChapterIndex = clamped
                             }
                         ),
                         in: 0...Double(max(chapters.count - 1, 1)),
@@ -705,7 +729,7 @@ struct ReaderView: View {
                             }
                         }
                     }
-                    .padding(.vertical, 6)
+                    .frame(minHeight: 44)
                     .accessibilityLabel("章节进度滑杆")
 
                     Button {
@@ -718,7 +742,7 @@ struct ReaderView: View {
                                 .font(.caption2.weight(.bold))
                         }
                         .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
+                        .frame(minWidth: 74, minHeight: 44)
                         .background(Color(.tertiarySystemFill).opacity(0.65), in: Capsule())
                         .contentShape(Capsule())
                     }
@@ -732,7 +756,7 @@ struct ReaderView: View {
             Divider()
                 .opacity(0.45)
 
-            // 第二区：四大主控按钮（独立 54pt 高热区 + 10pt 横向间距 + 清晰独立圆角底衬，彻底隔离滑杆与屏幕底部）
+            // 第二区：四大主控按钮（独立 56pt 高热区 + 10pt 横向间距 + 清晰独立圆角底衬，彻底隔离滑杆与屏幕底部）
             HStack(spacing: 10) {
                 hudActionButton(icon: "list.bullet", label: "目录") { showChapterList = true }
                 hudActionButton(
@@ -757,7 +781,7 @@ struct ReaderView: View {
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .frame(maxWidth: .infinity, minHeight: 56)
                     .background(Color(.tertiarySystemFill).opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
@@ -765,10 +789,15 @@ struct ReaderView: View {
                 .accessibilityLabel("主题与排版设置")
             }
         }
+        .padding(18)
+        .background {
+            // 仅作背景兄弟层吸收按钮空隙的空白点击，绝不包住控件、绝不与按钮/滑杆争抢手势
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .fill(Color.black.opacity(0.001))
+                .onTapGesture {}
+        }
         .foregroundStyle(.primary)
-        .liquidGlassSurface(variant: .regular, cornerRadius: 28, padding: 18)
-        .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .onTapGesture {}
+        .liquidGlassSurface(variant: .regular, cornerRadius: 28, padding: 0)
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
     }
@@ -784,7 +813,7 @@ struct ReaderView: View {
                     .lineLimit(1)
             }
             .foregroundStyle(isActive ? Color.accentColor : Color.primary)
-            .frame(maxWidth: .infinity, minHeight: 54)
+            .frame(maxWidth: .infinity, minHeight: 56)
             .background(
                 (isActive ? Color.accentColor.opacity(0.14) : Color(.tertiarySystemFill).opacity(0.45)),
                 in: RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -796,10 +825,11 @@ struct ReaderView: View {
     }
 
     private var ttsFloatingBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 2) {
             Image(systemName: "waveform")
                 .foregroundStyle(Color.accentColor)
                 .symbolEffect(.variableColor.iterative, isActive: !tts.isPaused)
+                .padding(.leading, 4)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(tts.activeParagraphText.isEmpty ? "正在朗读…" : tts.activeParagraphText)
@@ -821,24 +851,31 @@ struct ReaderView: View {
                     }
                 }
             }
+            .padding(.horizontal, 4)
 
-            Spacer()
+            Spacer(minLength: 2)
 
             Button {
                 cycleTTSSpeed()
             } label: {
                 Text(String(format: "%.2fx", settings.ttsRate * 2))
                     .font(.caption2.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
                     .background(Color(.tertiarySystemFill), in: Capsule())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("切换听书倍速，当前 \(String(format: "%.2f", settings.ttsRate * 2)) 倍")
 
             Button { showTTSSettingsSheet = true } label: {
-                Image(systemName: "slider.horizontal.3").font(.subheadline)
+                Image(systemName: "slider.horizontal.3")
+                    .font(.subheadline)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("配置听书语速与自定义 TTS")
 
             Menu {
@@ -847,22 +884,38 @@ struct ReaderView: View {
                 Button("30 分钟后关闭") { tts.setSleepTimer(minutes: 30) }
                 Button("60 分钟后关闭") { tts.setSleepTimer(minutes: 60) }
             } label: {
-                Image(systemName: "timer").font(.subheadline)
+                Image(systemName: "timer")
+                    .font(.subheadline)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("听书定时关闭")
 
             Button { tts.togglePauseResume() } label: {
-                Image(systemName: tts.isPaused ? "play.fill" : "pause.fill").font(.subheadline)
+                Image(systemName: tts.isPaused ? "play.fill" : "pause.fill")
+                    .font(.subheadline)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel(tts.isPaused ? "继续朗读" : "暂停朗读")
 
             Button { tts.stop() } label: {
-                Image(systemName: "xmark").font(.caption.bold())
+                Image(systemName: "xmark")
+                    .font(.caption.bold())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("停止听书")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(Color.black.opacity(0.001))
+                .onTapGesture {}
+        }
         .liquidGlassSurface(variant: .regular, cornerRadius: 22, padding: 0)
     }
 

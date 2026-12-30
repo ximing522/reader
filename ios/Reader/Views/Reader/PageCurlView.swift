@@ -39,6 +39,11 @@ enum ReaderChromeFormatter {
         case next
     }
 
+    /// 菜单 HUD 展开时彻底禁用底层翻页点击与滑动手势，确保控件层点击优先级始终高于阅读页翻页区
+    static func shouldAllowPageTurn(hudVisible: Bool) -> Bool {
+        !hudVisible
+    }
+
     /// 0: 经典左右翻页 | 1: 单手全屏点击下一页（中上区域呼出菜单） | 2: 左手习惯（左下一页/右上一页）
     static func resolveTap(location: CGPoint, in size: CGSize, mode: Int) -> TapAction {
         let w = max(size.width, 1)
@@ -155,6 +160,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     let bookName: String
     let chapterProgressText: String
     let activeTTSParagraph: String?
+    let isInteractionEnabled: Bool
 
     let onTapCenter: () -> Void
     let onReachPreviousChapter: () -> Void
@@ -186,6 +192,9 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         pvc.view.addGestureRecognizer(edgePan)
 
         context.coordinator.pageViewController = pvc
+        context.coordinator.tapGesture = tap
+        context.coordinator.edgePanGesture = edgePan
+        applyInteractionState(to: pvc, coordinator: context.coordinator, enabled: isInteractionEnabled)
 
         if let initialVC = context.coordinator.viewController(at: currentPageIndex) {
             pvc.setViewControllers([initialVC], direction: .forward, animated: false)
@@ -193,10 +202,20 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         return pvc
     }
 
+    private func applyInteractionState(to pvc: UIPageViewController, coordinator: Coordinator, enabled: Bool) {
+        pvc.view.isUserInteractionEnabled = enabled
+        coordinator.tapGesture?.isEnabled = enabled
+        coordinator.edgePanGesture?.isEnabled = enabled
+        for gr in pvc.gestureRecognizers {
+            gr.isEnabled = enabled
+        }
+    }
+
     func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
         context.coordinator.parent = self
         context.coordinator.pageViewController = pvc
         pvc.view.backgroundColor = theme.uiBackgroundColor
+        applyInteractionState(to: pvc, coordinator: context.coordinator, enabled: isInteractionEnabled)
 
         let safeIndex = min(max(currentPageIndex, 0), max(pages.count - 1, 0))
         guard pages.indices.contains(safeIndex) else { return }
@@ -265,6 +284,8 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: ReaderPageViewController
         weak var pageViewController: UIPageViewController?
+        weak var tapGesture: UITapGestureRecognizer?
+        weak var edgePanGesture: UIPanGestureRecognizer?
         var isAnimatingTransition: Bool = false
         private var lastEdgeChapterSwitchAt: Date = .distantPast
 
@@ -272,8 +293,12 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             self.parent = parent
         }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            parent.isInteractionEnabled
+        }
+
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            true
+            parent.isInteractionEnabled
         }
 
         func viewController(at index: Int) -> SinglePageContentViewController? {
@@ -330,7 +355,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         }
 
         @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
-            guard gesture.state == .ended, let view = gesture.view else { return }
+            guard parent.isInteractionEnabled, gesture.state == .ended, let view = gesture.view else { return }
             let translation = gesture.translation(in: view)
             let velocity = gesture.velocity(in: view)
             guard abs(translation.x) > abs(translation.y) * 1.25 else { return }
@@ -355,7 +380,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let view = gesture.view else { return }
+            guard parent.isInteractionEnabled, let view = gesture.view else { return }
             // 若用户当前正在长按选字，点击仅取消选区不误翻页
             if let currentVC = pageViewController?.viewControllers?.first as? SinglePageContentViewController,
                currentVC.hasActiveTextSelection {
@@ -397,6 +422,7 @@ struct CoverPageTurnView: View {
     let bookName: String
     let chapterProgressText: String
     let activeTTSParagraph: String?
+    let isInteractionEnabled: Bool
 
     let onTapCenter: () -> Void
     let onReachPreviousChapter: () -> Void
@@ -451,7 +477,7 @@ struct CoverPageTurnView: View {
             .gesture(
                 DragGesture(minimumDistance: 8, coordinateSpace: .local)
                     .onChanged { value in
-                        guard !isAnimatingTurn else { return }
+                        guard isInteractionEnabled, !isAnimatingTurn else { return }
                         let tx = value.translation.width
                         if tx < 0 && currentPageIndex + 1 >= pages.count {
                             dragOffset = tx * 0.35
@@ -462,7 +488,7 @@ struct CoverPageTurnView: View {
                         }
                     }
                     .onEnded { value in
-                        guard !isAnimatingTurn else { return }
+                        guard isInteractionEnabled, !isAnimatingTurn else { return }
                         let tx = value.translation.width
                         let predicted = value.predictedEndTranslation.width
                         let threshold = width * 0.20
@@ -489,7 +515,7 @@ struct CoverPageTurnView: View {
                     }
             )
             .onTapGesture { location in
-                guard !isAnimatingTurn else { return }
+                guard isInteractionEnabled, !isAnimatingTurn else { return }
                 let action = ReaderChromeFormatter.resolveTap(location: location, in: geo.size, mode: chrome.tapZoneMode)
                 switch action {
                 case .previous:
@@ -543,6 +569,7 @@ struct InstantPageTurnView: View {
     let bookName: String
     let chapterProgressText: String
     let activeTTSParagraph: String?
+    let isInteractionEnabled: Bool
 
     let onTapCenter: () -> Void
     let onReachPreviousChapter: () -> Void
@@ -570,6 +597,7 @@ struct InstantPageTurnView: View {
             .gesture(
                 DragGesture(minimumDistance: 24, coordinateSpace: .local)
                     .onEnded { value in
+                        guard isInteractionEnabled else { return }
                         let tx = value.translation.width
                         if tx < -36 {
                             ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
@@ -589,6 +617,7 @@ struct InstantPageTurnView: View {
                     }
             )
             .onTapGesture { location in
+                guard isInteractionEnabled else { return }
                 let action = ReaderChromeFormatter.resolveTap(location: location, in: geo.size, mode: chrome.tapZoneMode)
                 switch action {
                 case .previous:

@@ -265,4 +265,24 @@ final class ReaderPaginatorTests: XCTestCase {
         let darkColor = bodyAttrs(darkText[0])[.foregroundColor] as? UIColor
         XCTAssertNotEqual(baseColor, darkColor)
     }
+
+    /// 验证菜单 HUD 显示时彻底禁用翻页手势，且阅读态三种点击热区映射正确
+    func testHUDBlocksPageTurnAndTapZonesResolveAccurately() {
+        XCTAssertFalse(ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: true))
+        XCTAssertTrue(ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: false))
+
+        let size = CGSize(width: 402, height: 796)
+        // 经典模式：左上一页 / 中菜单 / 右下一页
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 40, y: 400), in: size, mode: 0), .previous)
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 201, y: 400), in: size, mode: 0), .centerMenu)
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 360, y: 400), in: size, mode: 0), .next)
+
+        // 单手模式：中上呼出菜单，其余全屏下一页
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 201, y: 360), in: size, mode: 1), .centerMenu)
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 40, y: 700), in: size, mode: 1), .next)
+
+        // 左手模式：左下一页 / 右上一页
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 40, y: 400), in: size, mode: 2), .next)
+        XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 360, y: 400), in: size, mode: 2), .previous)
+    }
 }

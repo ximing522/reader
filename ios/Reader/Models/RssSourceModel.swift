@@ -4,12 +4,12 @@ import SwiftData
 /// RSS 订阅源 SwiftData 模型（对齐安卓开源阅读 RSS 订阅模块）
 @Model
 final class RssSourceRecord {
-    var sourceUrl: String
-    var sourceName: String
-    var sourceGroup: String
+    var sourceUrl: String = ""
+    var sourceName: String = ""
+    var sourceGroup: String = "默认"
     var sourceIcon: String?
-    var enabled: Bool
-    var lastUpdateTime: Date
+    var enabled: Bool = true
+    var lastUpdateTime: Date = Date()
 
     init(
         sourceUrl: String,

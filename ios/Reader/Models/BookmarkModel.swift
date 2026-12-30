@@ -4,15 +4,15 @@ import SwiftData
 /// 书签模型（兼容 Legado Bookmark）
 @Model
 final class BookmarkRecord {
-    var bookUrl: String
-    var bookName: String
-    var bookAuthor: String
-    var chapterIndex: Int
-    var chapterTitle: String
-    var chapterPos: Int
-    var quoteText: String
-    var note: String
-    var createdAt: Date
+    var bookUrl: String = ""
+    var bookName: String = ""
+    var bookAuthor: String = ""
+    var chapterIndex: Int = 0
+    var chapterTitle: String = ""
+    var chapterPos: Int = 0
+    var quoteText: String = ""
+    var note: String = ""
+    var createdAt: Date = Date()
 
     init(
         bookUrl: String,

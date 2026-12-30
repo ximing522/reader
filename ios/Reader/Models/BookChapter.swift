@@ -4,17 +4,17 @@ import SwiftData
 /// 书籍章节模型（兼容在线书源与本地 TXT/EPUB/PDF 章节）
 @Model
 final class BookChapter {
-    var bookUrl: String
-    var url: String
-    var title: String
-    var index: Int
-    var isVolume: Bool
-    var baseUrl: String
-    var startOffset: Int64
-    var endOffset: Int64
+    var bookUrl: String = ""
+    var url: String = ""
+    var title: String = ""
+    var index: Int = 0
+    var isVolume: Bool = false
+    var baseUrl: String = ""
+    var startOffset: Int64 = 0
+    var endOffset: Int64 = 0
     var resourcePath: String?
     var cachedContent: String?
-    var isDownloaded: Bool
+    var isDownloaded: Bool = false
     var updateTime: String?
 
     init(

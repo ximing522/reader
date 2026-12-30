@@ -12,35 +12,35 @@ enum BookOriginType {
 /// 书架书籍 SwiftData 模型（兼容 Legado Book 字段结构）
 @Model
 final class Book {
-    var bookUrl: String
-    var tocUrl: String
-    var origin: String
-    var originName: String
-    var name: String
-    var author: String
+    var bookUrl: String = ""
+    var tocUrl: String = ""
+    var origin: String = BookOriginType.local
+    var originName: String = "本地书籍"
+    var name: String = ""
+    var author: String = "未知作者"
     var kind: String?
     var coverUrl: String?
     var customCoverUrl: String?
     var intro: String?
     var customIntro: String?
     var charset: String?
-    var type: Int
-    var groupId: Int
+    var type: Int = 0
+    var groupId: Int = 0
     var latestChapterTitle: String?
-    var latestChapterTime: Date
-    var lastCheckTime: Date
-    var lastCheckCount: Int
-    var totalChapterNum: Int
+    var latestChapterTime: Date = Date()
+    var lastCheckTime: Date = Date()
+    var lastCheckCount: Int = 0
+    var totalChapterNum: Int = 0
     var durChapterTitle: String?
-    var durChapterIndex: Int
-    var durChapterPos: Int
-    var durChapterTime: Date
+    var durChapterIndex: Int = 0
+    var durChapterPos: Int = 0
+    var durChapterTime: Date = Date()
     var wordCount: String?
-    var canUpdate: Bool
-    var sortOrder: Int
-    var isPinned: Bool
-    var useReplaceRule: Bool
-    var reverseToc: Bool
+    var canUpdate: Bool = true
+    var sortOrder: Int = 0
+    var isPinned: Bool = false
+    var useReplaceRule: Bool = true
+    var reverseToc: Bool = false
     var variableJSON: String?
     var localFileName: String?
 

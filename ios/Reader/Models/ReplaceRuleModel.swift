@@ -4,17 +4,17 @@ import SwiftData
 /// 正文替换净化规则（兼容安卓阅读 3.0 ReplaceRule JSON）
 @Model
 final class ReplaceRuleRecord {
-    var ruleId: Int64
-    var name: String
-    var groupName: String
-    var pattern: String
-    var replacement: String
-    var scope: String
-    var isEnabled: Bool
-    var isRegex: Bool
-    var scopeTitle: Bool
-    var scopeContent: Bool
-    var sortOrder: Int
+    var ruleId: Int64 = 0
+    var name: String = ""
+    var groupName: String = ""
+    var pattern: String = ""
+    var replacement: String = ""
+    var scope: String = ""
+    var isEnabled: Bool = true
+    var isRegex: Bool = true
+    var scopeTitle: Bool = false
+    var scopeContent: Bool = true
+    var sortOrder: Int = 0
 
     init(
         ruleId: Int64 = Int64(Date().timeIntervalSince1970 * 1000),

@@ -310,18 +310,18 @@ struct LegadoBookSource: Codable, Identifiable, Hashable, Sendable {
 /// SwiftData 书源存储记录（保存原始 JSON 保证导出零丢失）
 @Model
 final class BookSourceRecord {
-    var bookSourceUrl: String
-    var bookSourceName: String
-    var bookSourceGroup: String
-    var bookSourceType: Int
-    var enabled: Bool
-    var enabledExplore: Bool
-    var customOrder: Int
-    var weight: Int
-    var respondTime: Int64
-    var lastUpdateTime: Date
-    var hasExplore: Bool
-    var rawJSON: String
+    var bookSourceUrl: String = ""
+    var bookSourceName: String = ""
+    var bookSourceGroup: String = ""
+    var bookSourceType: Int = 0
+    var enabled: Bool = true
+    var enabledExplore: Bool = true
+    var customOrder: Int = 0
+    var weight: Int = 0
+    var respondTime: Int64 = 180000
+    var lastUpdateTime: Date = Date()
+    var hasExplore: Bool = false
+    var rawJSON: String = "{}"
 
     init(from source: LegadoBookSource) {
         self.bookSourceUrl = source.bookSourceUrl

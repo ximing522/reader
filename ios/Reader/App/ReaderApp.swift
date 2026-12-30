@@ -16,11 +16,40 @@ struct ReaderApp: App {
             BookGroupRecord.self,
             RssSourceRecord.self
         ])
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
-        do {
-            self.modelContainer = try ModelContainer(for: schema, configurations: [config])
-        } catch {
-            fatalError("无法初始化 SwiftData 数据库: \(error)")
+
+        // 显式指定本地沙盒 SQLite 路径并禁用 CloudKit / AppGroup 自动探测，
+        // 避免自签证书（轻松签/全能签/Sideloadly/个人证书）携带 iCloud 权限时触发 CoreData 134060 启动闪退。
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        let storeURL = appSupport.appendingPathComponent("ReaderLocalStore.sqlite")
+
+        let localConfig = ModelConfiguration(
+            "ReaderLocalStore",
+            schema: schema,
+            url: storeURL,
+            allowsSave: true,
+            cloudKitDatabase: .none
+        )
+
+        if let container = try? ModelContainer(for: schema, configurations: [localConfig]) {
+            self.modelContainer = container
+        } else {
+            // 若旧库损坏，清理后重建本地库
+            for suffix in ["", "-shm", "-wal"] {
+                try? FileManager.default.removeItem(atPath: storeURL.path + suffix)
+            }
+            if let recreated = try? ModelContainer(for: schema, configurations: [localConfig]) {
+                self.modelContainer = recreated
+            } else {
+                // 最终兜底：内存容器，确保任何环境下永不启动闪退
+                let memConfig = ModelConfiguration(
+                    schema: schema,
+                    isStoredInMemoryOnly: true,
+                    groupContainer: .none,
+                    cloudKitDatabase: .none
+                )
+                self.modelContainer = try! ModelContainer(for: schema, configurations: [memConfig])
+            }
         }
     }
 

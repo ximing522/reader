@@ -19,11 +19,20 @@ on:
         description: "Release version string (e.g. 1.0.0)"
         required: false
         default: "1.0.0"
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-26-intel"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-26
 
 jobs:
   build-ipa:
     name: Build Unsigned iOS IPA (iOS 17+)
-    runs-on: macos-15-intel
+    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
 
     steps:
       - name: Checkout repository

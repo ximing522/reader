@@ -47,5 +47,6 @@ struct MainTabView: View {
             }
             .tag(Tab.settings)
         }
+        .tint(Color.accentColor)
     }
 }

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 页脚附加信息格式化（时间 + 电量，对齐 Legado TipConfig）
+/// 页脚附加信息与点击区域解析工具（对齐 Legado TipConfig + 点击区域自定义）
 enum ReaderChromeFormatter {
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -25,10 +25,47 @@ enum ReaderChromeFormatter {
         parts.append(progressText)
         return parts.joined(separator: " · ")
     }
+
+    enum TapAction {
+        case previous
+        case centerMenu
+        case next
+    }
+
+    /// 0: 经典左右翻页 | 1: 单手全屏点击下一页（顶部/中上 30% 呼出菜单） | 2: 左手习惯（左侧下一页/右侧上一页）
+    static func resolveTap(location: CGPoint, in size: CGSize, mode: Int) -> TapAction {
+        let w = max(size.width, 1)
+        let h = max(size.height, 1)
+        switch mode {
+        case 1:
+            if location.x > w * 0.25 && location.x < w * 0.75 && location.y > h * 0.25 && location.y < h * 0.65 {
+                return .centerMenu
+            }
+            return .next
+        case 2:
+            if location.x < w * 0.34 {
+                return .next
+            } else if location.x > w * 0.66 {
+                return .previous
+            } else {
+                return .centerMenu
+            }
+        default:
+            if location.x < w * 0.30 {
+                return .previous
+            } else if location.x > w * 0.70 {
+                return .next
+            } else {
+                return .centerMenu
+            }
+        }
+    }
 }
 
-/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`，支持点击区丝滑动画翻页与手势跟手）
+/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`）
+/// 修复 UIKit `viewControllerAfter/Before` 预取导致提前串章/连跳两章的隐患：仅在边界完成有效拖拽手势或点击翻页区时切章。
 struct ReaderPageViewController: UIViewControllerRepresentable {
+    let chapterIndex: Int
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
     let transitionStyle: UIPageViewController.TransitionStyle
@@ -58,7 +95,14 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
 
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
         pvc.view.addGestureRecognizer(tap)
+
+        // 边界跨章滑动手势：仅在已处于首/尾页且用户真正完成有效水平滑动后触发切章，彻底杜绝 UIKit 预取误切章与串章
+        let edgePan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleEdgePan(_:)))
+        edgePan.cancelsTouchesInView = false
+        edgePan.delegate = context.coordinator
+        pvc.view.addGestureRecognizer(edgePan)
 
         context.coordinator.pageViewController = pvc
 
@@ -75,34 +119,45 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
 
         let safeIndex = min(max(currentPageIndex, 0), max(pages.count - 1, 0))
         if let currentVC = pvc.viewControllers?.first as? SinglePageContentViewController {
-            let needsReload = currentVC.pageIndex != safeIndex
+            let needsReload = currentVC.chapterIndex != chapterIndex
+                || currentVC.pageIndex != safeIndex
                 || currentVC.totalPages != pages.count
                 || currentVC.layoutSignature != layoutSignature
                 || currentVC.chapterTitle != (pages.indices.contains(safeIndex) ? pages[safeIndex].chapterTitle : "")
                 || currentVC.textLength != (pages.indices.contains(safeIndex) ? pages[safeIndex].attributedText.length : 0)
 
             if needsReload, let newVC = context.coordinator.viewController(at: safeIndex) {
-                let sameChapter = currentVC.chapterTitle == newVC.chapterTitle && currentVC.layoutSignature == newVC.layoutSignature
+                let sameChapter = currentVC.chapterIndex == newVC.chapterIndex && currentVC.layoutSignature == newVC.layoutSignature
                 let direction: UIPageViewController.NavigationDirection = safeIndex >= currentVC.pageIndex ? .forward : .reverse
-                pvc.setViewControllers([newVC], direction: direction, animated: sameChapter && abs(safeIndex - currentVC.pageIndex) == 1)
+                pvc.setViewControllers(
+                    [newVC],
+                    direction: direction,
+                    animated: sameChapter && abs(safeIndex - currentVC.pageIndex) == 1
+                )
             }
         } else if let newVC = context.coordinator.viewController(at: safeIndex) {
             pvc.setViewControllers([newVC], direction: .forward, animated: false)
         }
     }
 
-    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: ReaderPageViewController
         weak var pageViewController: UIPageViewController?
+        private var lastEdgeChapterSwitchAt: Date = .distantPast
 
         init(_ parent: ReaderPageViewController) {
             self.parent = parent
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
         }
 
         func viewController(at index: Int) -> SinglePageContentViewController? {
             guard parent.pages.indices.contains(index) else { return nil }
             let page = parent.pages[index]
             return SinglePageContentViewController(
+                chapterIndex: parent.chapterIndex,
                 page: page,
                 theme: parent.theme,
                 chrome: parent.chrome,
@@ -113,21 +168,21 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         }
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
-            guard let vc = viewController as? SinglePageContentViewController else { return nil }
-            if vc.pageIndex > 0 {
-                return self.viewController(at: vc.pageIndex - 1)
+            guard let vc = viewController as? SinglePageContentViewController,
+                  vc.chapterIndex == parent.chapterIndex,
+                  vc.pageIndex > 0 else {
+                return nil
             }
-            DispatchQueue.main.async { self.parent.onReachPreviousChapter() }
-            return nil
+            return self.viewController(at: vc.pageIndex - 1)
         }
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
-            guard let vc = viewController as? SinglePageContentViewController else { return nil }
-            if vc.pageIndex + 1 < parent.pages.count {
-                return self.viewController(at: vc.pageIndex + 1)
+            guard let vc = viewController as? SinglePageContentViewController,
+                  vc.chapterIndex == parent.chapterIndex,
+                  vc.pageIndex + 1 < parent.pages.count else {
+                return nil
             }
-            DispatchQueue.main.async { self.parent.onReachNextChapter() }
-            return nil
+            return self.viewController(at: vc.pageIndex + 1)
         }
 
         func pageViewController(
@@ -136,27 +191,49 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             previousViewControllers: [UIViewController],
             transitionCompleted completed: Bool
         ) {
-            guard completed, let vc = pageViewController.viewControllers?.first as? SinglePageContentViewController else { return }
+            guard completed,
+                  let vc = pageViewController.viewControllers?.first as? SinglePageContentViewController,
+                  vc.chapterIndex == parent.chapterIndex else { return }
             DispatchQueue.main.async { self.parent.currentPageIndex = vc.pageIndex }
+        }
+
+        @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
+            guard gesture.state == .ended, let view = gesture.view else { return }
+            let translation = gesture.translation(in: view)
+            let velocity = gesture.velocity(in: view)
+            guard abs(translation.x) > abs(translation.y) * 1.25 else { return }
+            guard Date().timeIntervalSince(lastEdgeChapterSwitchAt) > 0.45 else { return }
+
+            let isAtLastPage = parent.pages.isEmpty || parent.currentPageIndex + 1 >= parent.pages.count
+            let isAtFirstPage = parent.currentPageIndex <= 0
+
+            if isAtLastPage && (translation.x < -55 || (translation.x < -22 && velocity.x < -480)) {
+                lastEdgeChapterSwitchAt = Date()
+                DispatchQueue.main.async { self.parent.onReachNextChapter() }
+            } else if isAtFirstPage && (translation.x > 55 || (translation.x > 22 && velocity.x > 480)) {
+                lastEdgeChapterSwitchAt = Date()
+                DispatchQueue.main.async { self.parent.onReachPreviousChapter() }
+            }
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view else { return }
             let loc = gesture.location(in: view)
-            let width = view.bounds.width
-            if loc.x < width * 0.30 {
+            let action = ReaderChromeFormatter.resolveTap(location: loc, in: view.bounds.size, mode: parent.chrome.tapZoneMode)
+            switch action {
+            case .previous:
                 if parent.currentPageIndex > 0 {
                     parent.currentPageIndex -= 1
                 } else {
                     parent.onReachPreviousChapter()
                 }
-            } else if loc.x > width * 0.70 {
+            case .next:
                 if parent.currentPageIndex + 1 < parent.pages.count {
                     parent.currentPageIndex += 1
                 } else {
                     parent.onReachNextChapter()
                 }
-            } else {
+            case .centerMenu:
                 parent.onTapCenter()
             }
         }
@@ -242,21 +319,23 @@ struct CoverPageTurnView: View {
             )
             .onTapGesture { location in
                 guard !isAnimatingTurn else { return }
-                if location.x < width * 0.30 {
+                let action = ReaderChromeFormatter.resolveTap(location: location, in: geo.size, mode: chrome.tapZoneMode)
+                switch action {
+                case .previous:
                     if currentPageIndex > 0 {
                         dragOffset = 1
                         animatePageAdvance(to: width, delta: -1)
                     } else {
                         onReachPreviousChapter()
                     }
-                } else if location.x > width * 0.70 {
+                case .next:
                     if currentPageIndex + 1 < pages.count {
                         dragOffset = -1
                         animatePageAdvance(to: -width, delta: 1)
                     } else {
                         onReachNextChapter()
                     }
-                } else {
+                case .centerMenu:
                     onTapCenter()
                 }
             }
@@ -282,7 +361,7 @@ struct CoverPageTurnView: View {
     }
 }
 
-/// 无动画瞬切翻页视图（对齐 Legado pageAnim = none，零延迟即时切页，墨水屏/极简偏好用户首选）
+/// 无动画瞬切翻页视图（对齐 Legado pageAnim = none，零延迟即时切页）
 struct InstantPageTurnView: View {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
@@ -297,7 +376,6 @@ struct InstantPageTurnView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let width = max(geo.size.width, 1)
             Group {
                 if pages.indices.contains(currentPageIndex) {
                     ReaderStaticPageBody(
@@ -332,19 +410,21 @@ struct InstantPageTurnView: View {
                     }
             )
             .onTapGesture { location in
-                if location.x < width * 0.30 {
+                let action = ReaderChromeFormatter.resolveTap(location: location, in: geo.size, mode: chrome.tapZoneMode)
+                switch action {
+                case .previous:
                     if currentPageIndex > 0 {
                         currentPageIndex -= 1
                     } else {
                         onReachPreviousChapter()
                     }
-                } else if location.x > width * 0.70 {
+                case .next:
                     if currentPageIndex + 1 < pages.count {
                         currentPageIndex += 1
                     } else {
                         onReachNextChapter()
                     }
-                } else {
+                case .centerMenu:
                     onTapCenter()
                 }
             }
@@ -365,7 +445,7 @@ private struct ReaderStaticPageBody: View {
             if chrome.showHeader {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
-                        .font(.caption)
+                        .font(.system(size: chrome.headerFooterFontSize))
                         .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
                         .lineLimit(1)
                     if chrome.showHeaderFooterDivider {
@@ -395,7 +475,7 @@ private struct ReaderStaticPageBody: View {
                         Spacer()
                         Text("\(page.pageIndex + 1) / \(page.totalPages)")
                     }
-                    .font(.caption2.monospacedDigit())
+                    .font(.system(size: chrome.headerFooterFontSize).monospacedDigit())
                     .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
                 }
                 .padding(.top, max(8, chrome.marginBottom * 0.55))
@@ -430,8 +510,9 @@ private struct AttributedTextLabel: UIViewRepresentable {
     }
 }
 
-/// 单页渲染控制器（仿真翻页与左右平滑翻页使用）
+/// 单页渲染控制器（仿真翻页与左右平滑翻页使用，记录 chapterIndex 防止跨章复用串页）
 final class SinglePageContentViewController: UIViewController {
+    let chapterIndex: Int
     let pageIndex: Int
     let totalPages: Int
     let layoutSignature: String
@@ -445,6 +526,7 @@ final class SinglePageContentViewController: UIViewController {
     private let chapterProgressText: String
 
     init(
+        chapterIndex: Int,
         page: ReaderPage,
         theme: ReaderTheme,
         chrome: ReaderPageChromeConfig,
@@ -452,6 +534,7 @@ final class SinglePageContentViewController: UIViewController {
         bookName: String,
         chapterProgressText: String
     ) {
+        self.chapterIndex = chapterIndex
         self.page = page
         self.pageIndex = page.pageIndex
         self.totalPages = page.totalPages
@@ -495,7 +578,7 @@ final class SinglePageContentViewController: UIViewController {
         if chrome.showHeader {
             let headerLabel = UILabel()
             headerLabel.text = page.pageIndex == 0 ? bookName : page.chapterTitle
-            headerLabel.font = .preferredFont(forTextStyle: .caption1)
+            headerLabel.font = .systemFont(ofSize: chrome.headerFooterFontSize, weight: .regular)
             headerLabel.textColor = secondaryColor
             headerLabel.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(headerLabel)
@@ -528,13 +611,13 @@ final class SinglePageContentViewController: UIViewController {
         if chrome.showFooter {
             let footerLeft = UILabel()
             footerLeft.text = ReaderChromeFormatter.leftFooterText(progressText: chapterProgressText, chrome: chrome)
-            footerLeft.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            footerLeft.font = .monospacedDigitSystemFont(ofSize: chrome.headerFooterFontSize, weight: .regular)
             footerLeft.textColor = secondaryColor
             footerLeft.translatesAutoresizingMaskIntoConstraints = false
 
             let footerRight = UILabel()
             footerRight.text = "\(page.pageIndex + 1) / \(page.totalPages)"
-            footerRight.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            footerRight.font = .monospacedDigitSystemFont(ofSize: chrome.headerFooterFontSize, weight: .regular)
             footerRight.textColor = secondaryColor
             footerRight.translatesAutoresizingMaskIntoConstraints = false
 

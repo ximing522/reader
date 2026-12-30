@@ -28,12 +28,17 @@ struct BookSearchHit: Identifiable, Hashable, Sendable {
 /// 后台 SwiftData @ModelActor：负责超大目录读写、单章缓存读写、换源目录替换与后台全文检索
 @ModelActor
 actor ChapterStoreActor {
-    /// 后台加载书籍轻量目录摘要（绝不把所有已缓存正文加载到主线程内存）
+    /// 后台加载书籍轻量目录摘要（显式 propertiesToFetch 跳过 cachedContent 大字段，5000+ 章毫秒级加载）
     func fetchChapterSummaries(bookUrl: String) -> [ChapterSummary] {
-        let descriptor = FetchDescriptor<BookChapter>(
+        var descriptor = FetchDescriptor<BookChapter>(
             predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl },
             sortBy: [SortDescriptor(\.index)]
         )
+        descriptor.propertiesToFetch = [
+            \.bookUrl, \.url, \.title, \.index, \.isVolume,
+            \.baseUrl, \.startOffset, \.endOffset, \.resourcePath,
+            \.isDownloaded, \.updateTime
+        ]
         let rows = (try? modelContext.fetch(descriptor)) ?? []
         return rows.map { ch in
             ChapterSummary(
@@ -52,20 +57,36 @@ actor ChapterStoreActor {
         }
     }
 
-    /// 后台按需读取单章已缓存正文
-    func fetchCachedContent(bookUrl: String, chapterIndex: Int) -> String? {
+    /// 后台按需读取单章已缓存正文（严格校验 chapterUrl 匹配且内容无乱码，杜绝串章与旧乱码缓存污染）
+    func fetchCachedContent(bookUrl: String, chapterIndex: Int, expectedUrl: String? = nil) -> String? {
         let descriptor = FetchDescriptor<BookChapter>(
             predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
         )
-        return try? modelContext.fetch(descriptor).first?.cachedContent
+        guard let ch = try? modelContext.fetch(descriptor).first else { return nil }
+        if let expectedUrl, !expectedUrl.isEmpty, ch.url != expectedUrl {
+            return nil
+        }
+        guard let content = ch.cachedContent, !content.isEmpty else { return nil }
+        // 若旧缓存已被历史编码错误污染为乱码，自动判废并触发重新拉取
+        if CharsetDecoder.looksCorrupted(content) {
+            ch.cachedContent = nil
+            ch.isDownloaded = false
+            try? modelContext.save()
+            return nil
+        }
+        return content
     }
 
-    /// 后台保存单章缓存正文
-    func saveCachedContent(bookUrl: String, chapterIndex: Int, content: String) {
+    /// 后台保存单章缓存正文（严格校验 chapterUrl 匹配且正文非乱码，防止并发竞态写串章）
+    func saveCachedContent(bookUrl: String, chapterIndex: Int, chapterUrl: String? = nil, content: String) {
+        guard !content.isEmpty, !CharsetDecoder.looksCorrupted(content) else { return }
         let descriptor = FetchDescriptor<BookChapter>(
             predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
         )
         if let ch = try? modelContext.fetch(descriptor).first {
+            if let chapterUrl, !chapterUrl.isEmpty, ch.url != chapterUrl {
+                return
+            }
             ch.cachedContent = content
             ch.isDownloaded = true
             try? modelContext.save()

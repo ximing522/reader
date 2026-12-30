@@ -199,7 +199,7 @@ struct ContentSurfaceCardModifier: ViewModifier {
             .background {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 shape
-                    .fill(colorScheme == .dark ? Color(.secondarySystemBackground) : Color(hex: "#F6F5F2"))
+                    .fill(Color(.secondarySystemBackground))
                     .overlay {
                         shape.strokeBorder(
                             contrast == .increased
@@ -359,5 +359,20 @@ extension View {
 
     func contentSurfaceCard(cornerRadius: CGFloat = 20, padding: CGFloat = 14) -> some View {
         modifier(ContentSurfaceCardModifier(cornerRadius: cornerRadius, padding: padding))
+    }
+
+    /// 全 App 统一 Apple Books 列表样式（透明底色直接承接 NeutralPageBackground，彻底消除各页灰白割裂）
+    func appleBooksListSurface() -> some View {
+        self
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+    }
+
+    /// 全 App 统一 iOS 27 弹窗样式（大圆角 + 顶部拖拽指示条 + 统一 iOS 蓝主题色）
+    func appleBooksSheetStyle() -> some View {
+        self
+            .presentationDragIndicator(.visible)
+            .presentationCornerRadius(28)
+            .tint(Color.accentColor)
     }
 }

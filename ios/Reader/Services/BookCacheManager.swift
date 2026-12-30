@@ -58,7 +58,7 @@ final class BookCacheManager {
                     source: source,
                     nextChapterUrl: item.nextUrl
                 ) {
-                    await store.saveCachedContent(bookUrl: bookUrl, chapterIndex: item.chapterIndex, content: content)
+                    await store.saveCachedContent(bookUrl: bookUrl, chapterIndex: item.chapterIndex, chapterUrl: item.url, content: content)
                 }
                 await MainActor.run {
                     self.completedCount += 1

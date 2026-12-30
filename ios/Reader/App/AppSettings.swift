@@ -128,6 +128,15 @@ final class AppSettings {
     var showHeaderFooterDivider: Bool {
         didSet { defaults.set(showHeaderFooterDivider, forKey: "reader_showHeaderFooterDivider") }
     }
+    var headerFooterFontSize: Double { // 页眉/页脚字号（10~15pt，默认 11pt Apple Books 极简风）
+        didSet { defaults.set(headerFooterFontSize, forKey: "reader_headerFooterFontSize") }
+    }
+    var tapZoneMode: Int { // 0: 经典左右翻页, 1: 单手全屏点击下一页, 2: 左手习惯
+        didSet { defaults.set(tapZoneMode, forKey: "reader_tapZoneMode") }
+    }
+    var lockHorizontalMargins: Bool { // 左右页边距是否联动调节
+        didSet { defaults.set(lockHorizontalMargins, forKey: "reader_lockHorizontalMargins") }
+    }
 
     var hideStatusBar: Bool {
         didSet { defaults.set(hideStatusBar, forKey: "reader_hideStatusBar") }
@@ -237,6 +246,10 @@ final class AppSettings {
         self.showFooterTime = defaults.object(forKey: "reader_showFooterTime") as? Bool ?? false
         self.showFooterBattery = defaults.object(forKey: "reader_showFooterBattery") as? Bool ?? false
         self.showHeaderFooterDivider = defaults.object(forKey: "reader_showHeaderFooterDivider") as? Bool ?? false
+        let storedChromeFont = defaults.double(forKey: "reader_headerFooterFontSize")
+        self.headerFooterFontSize = storedChromeFont >= 10 ? storedChromeFont : 11.0
+        self.tapZoneMode = defaults.integer(forKey: "reader_tapZoneMode")
+        self.lockHorizontalMargins = defaults.object(forKey: "reader_lockHorizontalMargins") as? Bool ?? true
 
         self.hideStatusBar = defaults.object(forKey: "reader_hideStatusBar") as? Bool ?? true
         self.chineseConvertMode = defaults.integer(forKey: "reader_chineseConvertMode")
@@ -269,7 +282,7 @@ final class AppSettings {
 
     /// 排版配置签名：任意排版/配色/页眉页脚参数变化即刻变更，供阅读器 `.onChange` 实时重排生效
     var layoutSignature: String {
-        "\(fontFamily.rawValue)|\(fontWeightLevel)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(letterSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(marginLeft))|\(Int(marginRight))|\(Int(marginTop))|\(Int(marginBottom))|\(paragraphIndentCount)|\(textJustified)|\(titleAlignment)|\(Int(titleSizeDelta * 10))|\(Int(titleTopSpacing))|\(Int(titleBottomSpacing))|\(showHeader)|\(showFooter)|\(showFooterTime)|\(showFooterBattery)|\(showHeaderFooterDivider)|\(themeId)|\(followSystemAppearance)|\(useCustomColors)|\(customBgHex)|\(customTextHex)|\(chineseConvertMode)"
+        "\(fontFamily.rawValue)|\(fontWeightLevel)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(letterSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(marginLeft))|\(Int(marginRight))|\(Int(marginTop))|\(Int(marginBottom))|\(paragraphIndentCount)|\(textJustified)|\(titleAlignment)|\(Int(titleSizeDelta * 10))|\(Int(titleTopSpacing))|\(Int(titleBottomSpacing))|\(showHeader)|\(showFooter)|\(showFooterTime)|\(showFooterBattery)|\(showHeaderFooterDivider)|\(Int(headerFooterFontSize * 10))|\(tapZoneMode)|\(themeId)|\(followSystemAppearance)|\(useCustomColors)|\(customBgHex)|\(customTextHex)|\(chineseConvertMode)"
     }
 
     var activeTheme: ReaderTheme {
@@ -335,6 +348,9 @@ final class AppSettings {
         showFooterTime = false
         showFooterBattery = false
         showHeaderFooterDivider = false
+        headerFooterFontSize = 11.0
+        tapZoneMode = 0
+        lockHorizontalMargins = true
         followSystemAppearance = true
         useCustomColors = false
         themeId = "paper"

@@ -27,12 +27,21 @@ enum TxtBookParser {
         )
     ]
 
-    /// 自动识别本地 TXT 编码并读取文本
+    /// 内存缓存已解码的本地 TXT 全文 NSString（最多保留 3 本），切换章节毫秒级切片且彻底保证编码与偏移一致
+    private static let decodedTextCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 3
+        return c
+    }()
+
+    /// 自动识别本地 TXT 编码并读取文本（统一走抗乱码 CharsetDecoder，防止 GBK/UTF-8 误判）
     static func readText(from url: URL, preferredCharset: String? = nil) throws -> (text: String, detectedCharset: String) {
         let data = try Data(contentsOf: url)
         if let preferred = preferredCharset,
+           !preferred.isEmpty,
            let enc = CharsetDecoder.encoding(named: preferred),
-           let str = String(data: data, encoding: enc) {
+           let str = String(data: data, encoding: enc),
+           !CharsetDecoder.looksCorrupted(str) {
             return (stripBOM(str), preferred)
         }
 
@@ -60,7 +69,7 @@ enum TxtBookParser {
             return (stripBOM(big5), "Big5")
         }
 
-        return (String(decoding: data, as: UTF8.self), "UTF-8")
+        return (CharsetDecoder.decode(data: data, charsetHint: preferredCharset), "UTF-8")
     }
 
     /// 解析 TXT 章节列表（返回带 UTF-16 字符起止偏移量的章节数组，读取毫秒级响应）
@@ -140,10 +149,18 @@ enum TxtBookParser {
         return chapters
     }
 
-    /// 按偏移读取指定章节正文
+    /// 按偏移读取指定章节正文（命中已解码全文内存缓存，毫秒级切章且杜绝编码偏移漂移）
     static func readChapterContent(from url: URL, startOffset: Int64, endOffset: Int64, charset: String?) throws -> String {
-        let (text, _) = try readText(from: url, preferredCharset: charset)
-        let ns = text as NSString
+        let cacheKey = "\(url.path)|\(charset ?? "auto")" as NSString
+        let ns: NSString
+        if let cached = decodedTextCache.object(forKey: cacheKey) {
+            ns = cached
+        } else {
+            let (text, _) = try readText(from: url, preferredCharset: charset)
+            let boxed = text as NSString
+            decodedTextCache.setObject(boxed, forKey: cacheKey)
+            ns = boxed
+        }
         let s = max(0, min(Int(startOffset), ns.length))
         let e = max(s, min(Int(endOffset), ns.length))
         return ns.substring(with: NSRange(location: s, length: e - s))

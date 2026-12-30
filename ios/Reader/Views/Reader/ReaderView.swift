@@ -23,9 +23,11 @@ struct ReaderView: View {
     @State private var currentPageIndex: Int = 0
     @State private var viewportSize: CGSize = UIScreen.main.bounds.size
 
-    // 后台分页与下一章预排版缓存（切章 0ms 瞬开）
+    // 后台分页、防竞态切章令牌与下一章预排版缓存（杜绝切章串章，切章 0ms 瞬开）
+    @State private var chapterLoadTask: Task<Void, Never>? = nil
+    @State private var chapterLoadGeneration: Int = 0
     @State private var paginateTask: Task<Void, Never>? = nil
-    @State private var prefetchedChapterCache: [Int: (raw: String, purified: String, pages: [ReaderPage], signature: String)] = [:]
+    @State private var prefetchedChapterCache: [Int: (chapterUrl: String, raw: String, purified: String, pages: [ReaderPage], signature: String)] = [:]
 
     @State private var isLoading: Bool = false
     @State private var errorMessage: String? = nil
@@ -87,7 +89,7 @@ struct ReaderView: View {
                                 .padding(.horizontal, 32)
                             HStack(spacing: 12) {
                                 Button("重新加载") {
-                                    Task { await loadChapter(at: currentChapterIndex, forceReload: true) }
+                                    requestChapterLoad(at: currentChapterIndex, forceReload: true)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 if !book.isLocal {
@@ -174,6 +176,7 @@ struct ReaderView: View {
             setupTTSCallbacks()
         }
         .onDisappear {
+            chapterLoadTask?.cancel()
             paginateTask?.cancel()
             stopAutoPaging()
             UIApplication.shared.isIdleTimerDisabled = false
@@ -193,7 +196,7 @@ struct ReaderView: View {
                 onSelectChapter: { idx in
                     showChapterList = false
                     showHUD = false
-                    Task { await loadChapter(at: idx, jumpToLastPage: false) }
+                    requestChapterLoad(at: idx, jumpToLastPage: false)
                 }
             )
         }
@@ -213,7 +216,7 @@ struct ReaderView: View {
             BookSearchSheet(book: book) { chapIndex in
                 showBookSearch = false
                 showHUD = false
-                Task { await loadChapter(at: chapIndex) }
+                requestChapterLoad(at: chapIndex)
             }
         }
         .sheet(isPresented: $showReplaceRules, onDismiss: {
@@ -329,6 +332,7 @@ struct ReaderView: View {
 
         case .slide, .curl:
             ReaderPageViewController(
+                chapterIndex: currentChapterIndex,
                 pages: pages,
                 currentPageIndex: $currentPageIndex,
                 transitionStyle: settings.pageTurnMode == .curl ? .pageCurl : .scroll,
@@ -410,7 +414,7 @@ struct ReaderView: View {
                     Label(isAutoPaging ? "停止自动翻页" : "开启自动翻页", systemImage: isAutoPaging ? "pause.circle" : "play.circle")
                 }
                 Button {
-                    Task { await loadChapter(at: currentChapterIndex, forceReload: true) }
+                    requestChapterLoad(at: currentChapterIndex, forceReload: true)
                 } label: {
                     Label("重新加载本章", systemImage: "arrow.clockwise")
                 }
@@ -477,7 +481,7 @@ struct ReaderView: View {
                     step: 1
                 ) { editing in
                     if !editing {
-                        Task { await loadChapter(at: currentChapterIndex) }
+                        requestChapterLoad(at: currentChapterIndex)
                     }
                 }
 
@@ -636,24 +640,50 @@ struct ReaderView: View {
         }
 
         let startIndex = min(max(book.durChapterIndex, 0), chapters.count - 1)
-        await loadChapter(at: startIndex, restoreCharPos: book.durChapterPos)
+        requestChapterLoad(at: startIndex, restoreCharPos: book.durChapterPos)
     }
 
-    private func loadChapter(
+    /// 统一防竞态切章入口：取消旧章节加载与旧分页任务并递增代次令牌，彻底杜绝快滑/连点导致串到上一章正文
+    private func requestChapterLoad(
         at index: Int,
         forceReload: Bool = false,
         jumpToLastPage: Bool = false,
         restoreCharPos: Int? = nil
-    ) async {
+    ) {
         guard chapters.indices.contains(index) else { return }
+        chapterLoadTask?.cancel()
+        paginateTask?.cancel()
+        chapterLoadGeneration += 1
+        let generation = chapterLoadGeneration
+        chapterLoadTask = Task {
+            await loadChapter(
+                at: index,
+                generation: generation,
+                forceReload: forceReload,
+                jumpToLastPage: jumpToLastPage,
+                restoreCharPos: restoreCharPos
+            )
+        }
+    }
+
+    private func loadChapter(
+        at index: Int,
+        generation: Int,
+        forceReload: Bool = false,
+        jumpToLastPage: Bool = false,
+        restoreCharPos: Int? = nil
+    ) async {
+        guard chapters.indices.contains(index), generation == chapterLoadGeneration else { return }
         currentChapterIndex = index
         let chapter = chapters[index]
         errorMessage = nil
 
-        // 0ms 瞬切：命中预排版内存缓存（且排版配置未变化）
+        // 0ms 瞬切：严格同时校验 chapterUrl、排版签名与非乱码，绝不串章
         if !forceReload,
            let cached = prefetchedChapterCache[index],
-           cached.signature == effectiveLayoutSignature {
+           cached.chapterUrl == chapter.url,
+           cached.signature == effectiveLayoutSignature,
+           !CharsetDecoder.looksCorrupted(cached.raw) {
             currentRawContent = cached.raw
             currentPurifiedContent = cached.purified
             pages = cached.pages
@@ -666,7 +696,13 @@ struct ReaderView: View {
             return
         }
 
+        // 切章拉取前清空旧章节页面，彻底杜绝旧章正文残留在新章标题下
+        currentRawContent = ""
+        currentPurifiedContent = ""
+        pages = []
+        currentPageIndex = 0
         isLoading = true
+
         let container = modelContext.container
         let isLocal = book.isLocal
         let localURL = book.localFileURL
@@ -689,7 +725,9 @@ struct ReaderView: View {
                 }.value
             } else {
                 let chapterActor = ChapterStoreActor(modelContainer: container)
-                if !forceReload, let cached = await chapterActor.fetchCachedContent(bookUrl: bookUrl, chapterIndex: index), !cached.isEmpty {
+                if !forceReload,
+                   let cached = await chapterActor.fetchCachedContent(bookUrl: bookUrl, chapterIndex: index, expectedUrl: chapter.url),
+                   !cached.isEmpty {
                     text = cached
                 } else if let source {
                     let fetched = try await WebBookService.shared.fetchChapterContent(
@@ -698,8 +736,8 @@ struct ReaderView: View {
                         source: source,
                         nextChapterUrl: nextUrl
                     )
-                    await chapterActor.saveCachedContent(bookUrl: bookUrl, chapterIndex: index, content: fetched)
-                    if chapters.indices.contains(index) {
+                    await chapterActor.saveCachedContent(bookUrl: bookUrl, chapterIndex: index, chapterUrl: chapter.url, content: fetched)
+                    if generation == chapterLoadGeneration && chapters.indices.contains(index) {
                         chapters[index].isDownloaded = true
                     }
                     text = fetched
@@ -708,8 +746,12 @@ struct ReaderView: View {
                 }
             }
 
-            currentRawContent = text
+            guard generation == chapterLoadGeneration && !Task.isCancelled else { return }
+
             let (purified, newPages) = await computePurifiedAndPages(rawText: text, chapterTitle: chapter.title)
+            guard generation == chapterLoadGeneration && !Task.isCancelled else { return }
+
+            currentRawContent = text
             currentPurifiedContent = purified
             pages = newPages
             applyTargetPageIndex(jumpToLastPage: jumpToLastPage, restoreCharPos: restoreCharPos)
@@ -721,13 +763,16 @@ struct ReaderView: View {
                 tts.startSpeaking(text: currentPurifiedContent, bookTitle: book.name, chapterTitle: chapter.title)
             }
         } catch {
+            guard generation == chapterLoadGeneration && !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
             currentRawContent = ""
             currentPurifiedContent = ""
             pages = []
         }
 
-        isLoading = false
+        if generation == chapterLoadGeneration {
+            isLoading = false
+        }
     }
 
     private func computePurifiedAndPages(rawText: String, chapterTitle: String) async -> (String, [ReaderPage]) {
@@ -799,9 +844,11 @@ struct ReaderView: View {
         let nextIndex = index + 1
         guard chapters.indices.contains(nextIndex) else { return }
         let sig = effectiveLayoutSignature
-        if let existing = prefetchedChapterCache[nextIndex], existing.signature == sig { return }
-
         let nextChap = chapters[nextIndex]
+        if let existing = prefetchedChapterCache[nextIndex],
+           existing.chapterUrl == nextChap.url,
+           existing.signature == sig { return }
+
         let container = modelContext.container
         let isLocal = book.isLocal
         let localURL = book.localFileURL
@@ -829,7 +876,7 @@ struct ReaderView: View {
                 )
             } else {
                 let chapterActor = ChapterStoreActor(modelContainer: container)
-                if let cached = await chapterActor.fetchCachedContent(bookUrl: bookUrl, chapterIndex: nextIndex), !cached.isEmpty {
+                if let cached = await chapterActor.fetchCachedContent(bookUrl: bookUrl, chapterIndex: nextIndex, expectedUrl: nextChap.url), !cached.isEmpty {
                     rawText = cached
                 } else if let source, let fetched = try? await WebBookService.shared.fetchChapterContent(
                     chapterUrl: nextChap.url,
@@ -837,14 +884,14 @@ struct ReaderView: View {
                     source: source,
                     nextChapterUrl: afterNextUrl
                 ) {
-                    await chapterActor.saveCachedContent(bookUrl: bookUrl, chapterIndex: nextIndex, content: fetched)
+                    await chapterActor.saveCachedContent(bookUrl: bookUrl, chapterIndex: nextIndex, chapterUrl: nextChap.url, content: fetched)
                     rawText = fetched
                 } else {
                     rawText = nil
                 }
             }
 
-            guard let rawText, !rawText.isEmpty else { return }
+            guard let rawText, !rawText.isEmpty, !CharsetDecoder.looksCorrupted(rawText) else { return }
             let purifiedBody = ContentPurifier.purify(
                 rawText, bookName: bookName, bookOrigin: bookOrigin,
                 rules: rules, isTitle: false, useReplaceRule: useReplace, chineseConvertMode: convertMode
@@ -861,8 +908,8 @@ struct ReaderView: View {
                 if self.prefetchedChapterCache.count > 4 {
                     self.prefetchedChapterCache.removeAll()
                 }
-                self.prefetchedChapterCache[nextIndex] = (rawText, purifiedBody, prePages, sig)
-                if self.chapters.indices.contains(nextIndex) {
+                self.prefetchedChapterCache[nextIndex] = (nextChap.url, rawText, purifiedBody, prePages, sig)
+                if self.chapters.indices.contains(nextIndex) && self.chapters[nextIndex].url == nextChap.url {
                     self.chapters[nextIndex].isDownloaded = true
                 }
             }
@@ -893,7 +940,7 @@ struct ReaderView: View {
             showToast("已经是第一章")
             return
         }
-        Task { await loadChapter(at: currentChapterIndex - 1, jumpToLastPage: jumpToLastPage) }
+        requestChapterLoad(at: currentChapterIndex - 1, jumpToLastPage: jumpToLastPage)
     }
 
     private func goNextChapter() {
@@ -901,7 +948,7 @@ struct ReaderView: View {
             showToast("已经是最后一章")
             return
         }
-        Task { await loadChapter(at: currentChapterIndex + 1, jumpToLastPage: false) }
+        requestChapterLoad(at: currentChapterIndex + 1, jumpToLastPage: false)
     }
 
     private func saveReadingProgress() {
@@ -954,7 +1001,7 @@ struct ReaderView: View {
     private func setupTTSCallbacks() {
         tts.onChapterFinished = {
             if currentChapterIndex + 1 < chapters.count {
-                Task { await loadChapter(at: currentChapterIndex + 1) }
+                requestChapterLoad(at: currentChapterIndex + 1)
             }
         }
         tts.onNextChapterRequested = { goNextChapter() }

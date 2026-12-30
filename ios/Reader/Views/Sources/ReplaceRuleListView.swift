@@ -73,7 +73,7 @@ struct ReplaceRuleListView: View {
                         try? modelContext.save()
                     }
                 }
-                .listStyle(.insetGrouped)
+                .appleBooksListSurface()
             }
         }
         .navigationTitle("替换净化 (\(rules.count))")

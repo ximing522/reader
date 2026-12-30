@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 页眉、页脚与四边页边距渲染配置（跨翻页模式复用，对齐 Legado TipConfig + 四边独立边距）
+/// 页眉、页脚与四边页边距渲染配置（跨翻页模式复用，对齐 Legado TipConfig + 四边独立边距 + 点击区域模式）
 struct ReaderPageChromeConfig: Sendable, Equatable {
     let marginLeft: CGFloat
     let marginRight: CGFloat
@@ -12,6 +12,8 @@ struct ReaderPageChromeConfig: Sendable, Equatable {
     let showFooterTime: Bool
     let showFooterBattery: Bool
     let showHeaderFooterDivider: Bool
+    let headerFooterFontSize: CGFloat
+    let tapZoneMode: Int
 
     @MainActor
     init(from settings: AppSettings) {
@@ -24,6 +26,8 @@ struct ReaderPageChromeConfig: Sendable, Equatable {
         self.showFooterTime = settings.showFooterTime
         self.showFooterBattery = settings.showFooterBattery
         self.showHeaderFooterDivider = settings.showHeaderFooterDivider
+        self.headerFooterFontSize = CGFloat(settings.headerFooterFontSize)
+        self.tapZoneMode = settings.tapZoneMode
     }
 }
 

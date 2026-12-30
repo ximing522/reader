@@ -16,7 +16,10 @@ struct ChangeSourceSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            ZStack {
+                NeutralPageBackground()
+
+                VStack(spacing: 0) {
                 if isSearching || isSwitching {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.85)
@@ -86,7 +89,8 @@ struct ChangeSourceSheet: View {
                         }
                     }
                 }
-                .listStyle(.insetGrouped)
+                .appleBooksListSurface()
+                }
             }
             .navigationTitle("切换书源")
             .navigationBarTitleDisplayMode(.inline)
@@ -99,6 +103,7 @@ struct ChangeSourceSheet: View {
             }
             .task { await startSearch() }
         }
+        .appleBooksSheetStyle()
     }
 
     private func startSearch() async {

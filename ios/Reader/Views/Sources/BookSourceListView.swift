@@ -74,7 +74,7 @@ struct BookSourceListView: View {
                             .padding(.vertical, 6)
                         }
                     }
-                    .listStyle(.insetGrouped)
+                    .appleBooksListSurface()
                 }
             }
         }
@@ -204,6 +204,7 @@ struct BookSourceListView: View {
                         Task { await reloadFirstPage() }
                     }
                 }
+                .appleBooksSheetStyle()
             }
         }
         .sheet(isPresented: $showNewSourceEditor) {
@@ -212,6 +213,7 @@ struct BookSourceListView: View {
                     Task { await reloadFirstPage() }
                 }
             }
+            .appleBooksSheetStyle()
         }
         .sheet(isPresented: Binding(
             get: { exportFileURL != nil },

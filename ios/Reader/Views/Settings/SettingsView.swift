@@ -18,7 +18,10 @@ struct SettingsView: View {
     @State private var showRestoreFilePicker: Bool = false
 
     var body: some View {
-        List {
+        ZStack {
+            NeutralPageBackground()
+
+            List {
             // 数据概览
             Section {
                 HStack(spacing: 0) {
@@ -148,8 +151,9 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            }
+            .appleBooksListSurface()
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.large)
         .task {
@@ -221,7 +225,10 @@ struct SettingsView: View {
 /// 开源协议、上游版权与免责声明页（以安卓开源阅读 Legado 原项目为核心参考，完整保留 GPL-3.0 协议）
 struct OpenSourceLicenseView: View {
     var body: some View {
-        List {
+        ZStack {
+            NeutralPageBackground()
+
+            List {
             Section("项目开源协议") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GNU General Public License v3.0 (GPL-3.0)")
@@ -264,8 +271,9 @@ struct OpenSourceLicenseView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            }
+            .appleBooksListSurface()
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("开源协议与致谢")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -280,7 +288,10 @@ struct WebDAVSettingsView: View {
     @State private var statusMessage: String? = nil
 
     var body: some View {
-        Form {
+        ZStack {
+            NeutralPageBackground()
+
+            Form {
             Section("WebDAV 服务器配置（兼容坚果云 / Alist / 安卓开源阅读）") {
                 TextField("服务器地址", text: $settings.webdavURL)
                     .textInputAutocapitalization(.never)
@@ -320,6 +331,8 @@ struct WebDAVSettingsView: View {
                     }
                 }
             }
+            }
+            .scrollContentBackground(.hidden)
         }
         .navigationTitle("WebDAV 同步")
         .navigationBarTitleDisplayMode(.inline)
@@ -396,7 +409,10 @@ struct AllBookmarksView: View {
     @Query(sort: \BookmarkRecord.createdAt, order: .reverse) private var bookmarks: [BookmarkRecord]
 
     var body: some View {
-        List {
+        ZStack {
+            NeutralPageBackground()
+
+            List {
             if bookmarks.isEmpty {
                 ContentUnavailableView("暂无书签", systemImage: "bookmark", description: Text("在阅读界面点击右上角书签按钮即可记录进度与批注。"))
             } else {
@@ -431,8 +447,9 @@ struct AllBookmarksView: View {
                     try? modelContext.save()
                 }
             }
+            }
+            .appleBooksListSurface()
         }
-        .listStyle(.insetGrouped)
         .navigationTitle("全部书签")
         .navigationBarTitleDisplayMode(.inline)
     }

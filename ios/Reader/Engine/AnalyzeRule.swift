@@ -319,6 +319,26 @@ enum HtmlFormatter {
         for (entity, char) in entities {
             s = s.replacingOccurrences(of: entity, with: char)
         }
+        // 解码十进制 &#12345; 与十六进制 &#x4E2D; 数字 HTML 实体（防部分中文小说站反爬实体乱码）
+        if s.contains("&#"),
+           let regex = try? NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]{1,6})|([0-9]{1,7}));"#) {
+            let ns = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                var codePoint: UInt32? = nil
+                let hexRange = match.range(at: 1)
+                let decRange = match.range(at: 2)
+                if hexRange.location != NSNotFound {
+                    codePoint = UInt32(ns.substring(with: hexRange), radix: 16)
+                } else if decRange.location != NSNotFound {
+                    codePoint = UInt32(ns.substring(with: decRange), radix: 10)
+                }
+                if let cp = codePoint, let scalar = UnicodeScalar(cp),
+                   let swiftRange = Range(match.range, in: s) {
+                    s.replaceSubrange(swiftRange, with: String(scalar))
+                }
+            }
+        }
         return s
     }
 }

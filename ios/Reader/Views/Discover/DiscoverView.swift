@@ -91,6 +91,7 @@ struct DiscoverView: View {
         }
         .sheet(item: $selectedSearchItem) { item in
             NavigationStack { BookDetailView(book: item.toBook()) }
+                .appleBooksSheetStyle()
         }
         .sheet(item: $selectedGroupForPicker) { group in
             SearchSourcePickerSheet(group: group) { chosen in
@@ -99,6 +100,7 @@ struct DiscoverView: View {
                     selectedSearchItem = chosen
                 }
             }
+            .appleBooksSheetStyle()
         }
         .navigationDestination(isPresented: Binding(
             get: { selectedExplore != nil },

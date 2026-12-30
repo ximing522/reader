@@ -29,7 +29,10 @@ struct ChapterListSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            ZStack {
+                NeutralPageBackground()
+
+                VStack(spacing: 0) {
                 Picker("", selection: $activeTab) {
                     Text("目录 (\(chapters.count))").tag(0)
                     Text("书签 (\(bookBookmarks.count))").tag(1)
@@ -53,7 +56,7 @@ struct ChapterListSheet: View {
                                     if ch.isDownloaded {
                                         Image(systemName: "arrow.down.circle.fill")
                                             .font(.caption2)
-                                            .foregroundStyle(.green.opacity(0.75))
+                                            .foregroundStyle(Color.accentColor.opacity(0.75))
                                     }
                                     if ch.index == currentIndex {
                                         Image(systemName: "bookmark.fill")
@@ -116,7 +119,9 @@ struct ChapterListSheet: View {
                             }
                         }
                         .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
                     }
+                }
                 }
             }
             .navigationTitle(book.name)
@@ -128,9 +133,11 @@ struct ChapterListSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("关闭") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
+        .appleBooksSheetStyle()
     }
 
     private func rebuildDisplayedChapters(debounce: Bool) {

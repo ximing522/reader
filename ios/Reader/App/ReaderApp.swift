@@ -76,19 +76,21 @@ struct ReaderApp: App {
         let ext = url.pathExtension.lowercased()
         let context = modelContainer.mainContext
         if ext == "json" {
-            let accessed = url.startAccessingSecurityScopedResource()
-            let data = try? Data(contentsOf: url)
-            if accessed { url.stopAccessingSecurityScopedResource() }
-            guard let data else {
-                importAlertMessage = "无法读取所选 JSON 文件"
-                return
-            }
             let container = modelContainer
             Task {
                 do {
-                    let actor = BookSourceStoreActor(modelContainer: container)
-                    let count = try await actor.importSources(from: data) { _, _ in }
-                    importAlertMessage = "成功在后台导入 \(count) 个书源"
+                    let data: Data = try await Task.detached(priority: .userInitiated) {
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                        return try Data(contentsOf: url)
+                    }.value
+                    let actor = BookSourceStoreActor.shared(for: container)
+                    let report = try await actor.importSourcesDetailed(from: data) { _, _ in }
+                    if report.autoIsolatedCount > 0 {
+                        importAlertMessage = "成功在后台导入 \(report.importedCount) 个书源（\(report.autoIsolatedCount) 个失效源已自动隔离）"
+                    } else {
+                        importAlertMessage = "成功在后台导入 \(report.importedCount) 个书源"
+                    }
                 } catch {
                     importAlertMessage = "书源导入失败：\(error.localizedDescription)"
                 }

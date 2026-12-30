@@ -282,7 +282,12 @@ struct BookCoverView: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
         }
-        .shadow(color: .black.opacity(0.15), radius: 5, x: 0, y: 3)
+        // 使用独立实心圆角矩形承接阴影，让 CoreAnimation 走解析 shadowPath，滚动零离屏渲染开销
+        .background {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color(.secondarySystemBackground))
+                .shadow(color: .black.opacity(0.14), radius: 5, x: 0, y: 3)
+        }
         .task(id: coverUrl) {
             guard let url = coverUrl, !url.isEmpty else {
                 loadedImage = nil

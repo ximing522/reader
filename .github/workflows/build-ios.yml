@@ -9,10 +9,12 @@ on:
     paths:
       - "ios/**"
       - ".github/workflows/build-ios.yml"
+      - ".github/actions/build-ios-ipa/**"
   pull_request:
     paths:
       - "ios/**"
       - ".github/workflows/build-ios.yml"
+      - ".github/actions/build-ios-ipa/**"
   workflow_dispatch:
     inputs:
       version:
@@ -20,99 +22,82 @@ on:
         required: false
         default: "1.0.0"
       runner:
-        description: "macOS runner label"
+        description: "Primary macOS runner label (auto-falls back only on runner queue timeout)"
         required: false
         default: "macos-26-intel"
         type: choice
         options:
           - macos-26-intel
           - macos-15-intel
+          - macos-15
           - macos-26
 
-jobs:
-  build-ipa:
-    name: Build Unsigned iOS IPA (iOS 17+)
-    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: false
 
+jobs:
+  build-primary:
+    name: Build Unsigned iOS IPA (Primary)
+    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
+    outputs:
+      started: ${{ steps.mark-started.outputs.started }}
+    steps:
+      - name: Mark runner acquired
+        id: mark-started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & Package Unsigned iOS IPA
+        uses: ./.github/actions/build-ios-ipa
+        with:
+          version: ${{ github.event.inputs.version || '1.0.0' }}
+          build-number: ${{ github.run_number }}
+
+  # Only runs if build-primary timed out waiting for a GitHub-hosted runner (steps never started).
+  # If build-primary actually compiled and failed with a Swift/Xcode error, this fallback is skipped.
+  build-fallback-intel:
+    name: Build Unsigned iOS IPA (Fallback macos-15-intel)
+    needs: [build-primary]
+    if: ${{ failure() && needs.build-primary.outputs.started != 'true' && (github.event.inputs.runner || 'macos-26-intel') != 'macos-15-intel' }}
+    runs-on: macos-15-intel
+    outputs:
+      started: ${{ steps.mark-started.outputs.started }}
+    steps:
+      - name: Mark runner acquired
+        id: mark-started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build & Package Unsigned iOS IPA
+        uses: ./.github/actions/build-ios-ipa
+        with:
+          version: ${{ github.event.inputs.version || '1.0.0' }}
+          build-number: ${{ github.run_number }}
+
+  # Second-level fallback only if both primary and macos-15-intel failed to acquire a runner.
+  build-fallback-arm:
+    name: Build Unsigned iOS IPA (Fallback macos-15)
+    needs: [build-primary, build-fallback-intel]
+    if: >-
+      ${{
+        always()
+        && needs.build-primary.result == 'failure'
+        && needs.build-primary.outputs.started != 'true'
+        && (needs.build-fallback-intel.result == 'skipped' || (needs.build-fallback-intel.result == 'failure' && needs.build-fallback-intel.outputs.started != 'true'))
+        && (github.event.inputs.runner || 'macos-26-intel') != 'macos-15'
+      }}
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Latest Xcode
-        run: |
-          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
-          if [ -n "$LATEST_XCODE" ]; then
-            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
-          fi
-          xcodebuild -version
-          swift --version
-
-      - name: Install XcodeGen
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-        run: |
-          if ! command -v xcodegen &> /dev/null; then
-            brew install xcodegen
-          fi
-          xcodegen --version
-
-      - name: Generate AppIcon PNG (1024x1024)
-        run: |
-          python3 ios/scripts/generate_icon.py
-
-      - name: Generate Xcode project
-        working-directory: ios
-        run: |
-          xcodegen generate
-
-      - name: Resolve Swift Package dependencies
-        working-directory: ios
-        run: |
-          xcodebuild -resolvePackageDependencies -project Reader.xcodeproj -scheme Reader
-
-      - name: Build & Archive Unsigned iOS App
-        working-directory: ios
-        run: |
-          set -o pipefail
-          VERSION="${{ github.event.inputs.version || '1.0.0' }}"
-          BUILD_NUM="${{ github.run_number }}"
-          xcodebuild archive \
-            -project Reader.xcodeproj \
-            -scheme Reader \
-            -configuration Release \
-            -destination "generic/platform=iOS" \
-            -archivePath "$PWD/build/Reader.xcarchive" \
-            MARKETING_VERSION="$VERSION" \
-            CURRENT_PROJECT_VERSION="$BUILD_NUM" \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            | tee build.log
-
-      - name: Package IPA
-        working-directory: ios
-        run: |
-          APP_PATH="$PWD/build/Reader.xcarchive/Products/Applications/Reader.app"
-          if [ ! -d "$APP_PATH" ]; then
-            echo "Error: Reader.app not found at $APP_PATH"
-            exit 1
-          fi
-          rm -rf build/Payload build/Reader-iOS-unsigned.ipa
-          mkdir -p build/Payload
-          cp -R "$APP_PATH" build/Payload/
-          # Apply clean ad-hoc signature so Sideloadly / AltStore / ESign / TrollStore can re-sign cleanly
-          codesign --force --deep --sign - build/Payload/Reader.app
-          codesign -dvv build/Payload/Reader.app || true
-          cd build
-          zip -qry Reader-iOS-unsigned.ipa Payload
-          ls -lh Reader-iOS-unsigned.ipa
-
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+      - name: Build & Package Unsigned iOS IPA
+        uses: ./.github/actions/build-ios-ipa
         with:
-          name: Reader-iOS-unsigned-ipa
-          path: ios/build/Reader-iOS-unsigned.ipa
-          retention-days: 30
+          version: ${{ github.event.inputs.version || '1.0.0' }}
+          build-number: ${{ github.run_number }}

@@ -1,14 +1,39 @@
 import SwiftUI
 import UIKit
 
+/// 页脚附加信息格式化（时间 + 电量，对齐 Legado TipConfig）
+enum ReaderChromeFormatter {
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    @MainActor
+    static func leftFooterText(progressText: String, chrome: ReaderPageChromeConfig) -> String {
+        var parts: [String] = []
+        if chrome.showFooterTime {
+            parts.append(timeFormatter.string(from: Date()))
+        }
+        if chrome.showFooterBattery {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            let level = UIDevice.current.batteryLevel
+            if level >= 0 {
+                parts.append("\(Int(round(level * 100)))%")
+            }
+        }
+        parts.append(progressText)
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`，支持点击区丝滑动画翻页与手势跟手）
 struct ReaderPageViewController: UIViewControllerRepresentable {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
     let transitionStyle: UIPageViewController.TransitionStyle
     let theme: ReaderTheme
-    let horizontalMargin: CGFloat
-    let verticalMargin: CGFloat
+    let chrome: ReaderPageChromeConfig
     let layoutSignature: String
     let bookName: String
     let chapterProgressText: String
@@ -80,8 +105,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             return SinglePageContentViewController(
                 page: page,
                 theme: parent.theme,
-                horizontalMargin: parent.horizontalMargin,
-                verticalMargin: parent.verticalMargin,
+                chrome: parent.chrome,
                 layoutSignature: parent.layoutSignature,
                 bookName: parent.bookName,
                 chapterProgressText: parent.chapterProgressText
@@ -144,8 +168,7 @@ struct CoverPageTurnView: View {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
     let theme: ReaderTheme
-    let horizontalMargin: CGFloat
-    let verticalMargin: CGFloat
+    let chrome: ReaderPageChromeConfig
     let bookName: String
     let chapterProgressText: String
 
@@ -162,21 +185,18 @@ struct CoverPageTurnView: View {
             let progress = min(abs(dragOffset) / width, 1.0)
 
             ZStack {
-                // 底层下一页（左滑跟手露出）
                 if dragOffset < 0, pages.indices.contains(currentPageIndex + 1) {
-                    pageBody(pages[currentPageIndex + 1])
+                    ReaderStaticPageBody(page: pages[currentPageIndex + 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText)
                 }
 
-                // 当前页（左滑时 1:1 跟随手指移出并带动态投影）
                 if pages.indices.contains(currentPageIndex) {
-                    pageBody(pages[currentPageIndex])
+                    ReaderStaticPageBody(page: pages[currentPageIndex], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText)
                         .offset(x: dragOffset < 0 ? dragOffset : 0)
                         .shadow(color: .black.opacity(dragOffset < 0 ? 0.26 * (1 - progress * 0.5) : 0), radius: 14, x: 5, y: 0)
                 }
 
-                // 顶层上一页（右滑时从左侧 1:1 覆盖滑入）
                 if dragOffset > 0, pages.indices.contains(currentPageIndex - 1) {
-                    pageBody(pages[currentPageIndex - 1])
+                    ReaderStaticPageBody(page: pages[currentPageIndex - 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText)
                         .offset(x: -width + dragOffset)
                         .shadow(color: .black.opacity(0.26 * (1 - progress * 0.4)), radius: 14, x: 5, y: 0)
                 }
@@ -187,7 +207,6 @@ struct CoverPageTurnView: View {
                     .onChanged { value in
                         guard !isAnimatingTurn else { return }
                         let tx = value.translation.width
-                        // 边界轻阻尼，非边界 1:1 丝滑跟手
                         if tx < 0 && currentPageIndex + 1 >= pages.count {
                             dragOffset = tx * 0.35
                         } else if tx > 0 && currentPageIndex == 0 {
@@ -261,30 +280,132 @@ struct CoverPageTurnView: View {
             dragOffset = 0
         }
     }
+}
 
-    private func pageBody(_ page: ReaderPage) -> some View {
+/// 无动画瞬切翻页视图（对齐 Legado pageAnim = none，零延迟即时切页，墨水屏/极简偏好用户首选）
+struct InstantPageTurnView: View {
+    let pages: [ReaderPage]
+    @Binding var currentPageIndex: Int
+    let theme: ReaderTheme
+    let chrome: ReaderPageChromeConfig
+    let bookName: String
+    let chapterProgressText: String
+
+    let onTapCenter: () -> Void
+    let onReachPreviousChapter: () -> Void
+    let onReachNextChapter: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            Group {
+                if pages.indices.contains(currentPageIndex) {
+                    ReaderStaticPageBody(
+                        page: pages[currentPageIndex],
+                        theme: theme,
+                        chrome: chrome,
+                        bookName: bookName,
+                        chapterProgressText: chapterProgressText
+                    )
+                } else {
+                    theme.backgroundColor
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                    .onEnded { value in
+                        let tx = value.translation.width
+                        if tx < -36 {
+                            if currentPageIndex + 1 < pages.count {
+                                currentPageIndex += 1
+                            } else {
+                                onReachNextChapter()
+                            }
+                        } else if tx > 36 {
+                            if currentPageIndex > 0 {
+                                currentPageIndex -= 1
+                            } else {
+                                onReachPreviousChapter()
+                            }
+                        }
+                    }
+            )
+            .onTapGesture { location in
+                if location.x < width * 0.30 {
+                    if currentPageIndex > 0 {
+                        currentPageIndex -= 1
+                    } else {
+                        onReachPreviousChapter()
+                    }
+                } else if location.x > width * 0.70 {
+                    if currentPageIndex + 1 < pages.count {
+                        currentPageIndex += 1
+                    } else {
+                        onReachNextChapter()
+                    }
+                } else {
+                    onTapCenter()
+                }
+            }
+        }
+    }
+}
+
+/// 统一单页 SwiftUI 渲染体（供覆盖翻页与无动画瞬切复用，精确应用四边独立边距与页眉/页脚开关）
+private struct ReaderStaticPageBody: View {
+    let page: ReaderPage
+    let theme: ReaderTheme
+    let chrome: ReaderPageChromeConfig
+    let bookName: String
+    let chapterProgressText: String
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
-                .font(.caption)
-                .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
-                .lineLimit(1)
-                .padding(.top, max(6, verticalMargin * 0.5))
-                .padding(.bottom, max(10, verticalMargin * 0.75))
+            if chrome.showHeader {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
+                        .lineLimit(1)
+                    if chrome.showHeaderFooterDivider {
+                        Rectangle()
+                            .fill(theme.secondaryTextColor.opacity(0.18))
+                            .frame(height: 0.5)
+                    }
+                }
+                .padding(.top, max(6, chrome.marginTop * 0.45))
+                .padding(.bottom, max(8, chrome.marginTop * 0.55))
+            } else {
+                Spacer().frame(height: max(8, chrome.marginTop))
+            }
 
             AttributedTextLabel(attributedString: page.attributedText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-            HStack {
-                Text(chapterProgressText)
-                Spacer()
-                Text("\(page.pageIndex + 1) / \(page.totalPages)")
+            if chrome.showFooter {
+                VStack(spacing: 5) {
+                    if chrome.showHeaderFooterDivider {
+                        Rectangle()
+                            .fill(theme.secondaryTextColor.opacity(0.18))
+                            .frame(height: 0.5)
+                    }
+                    HStack {
+                        Text(ReaderChromeFormatter.leftFooterText(progressText: chapterProgressText, chrome: chrome))
+                        Spacer()
+                        Text("\(page.pageIndex + 1) / \(page.totalPages)")
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
+                }
+                .padding(.top, max(8, chrome.marginBottom * 0.55))
+                .padding(.bottom, max(6, chrome.marginBottom * 0.45))
+            } else {
+                Spacer().frame(height: max(8, chrome.marginBottom))
             }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
-            .padding(.top, max(8, verticalMargin * 0.6))
-            .padding(.bottom, max(6, verticalMargin * 0.5))
         }
-        .padding(.horizontal, horizontalMargin)
+        .padding(.leading, chrome.marginLeft)
+        .padding(.trailing, chrome.marginRight)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.backgroundColor)
     }
@@ -309,7 +430,7 @@ private struct AttributedTextLabel: UIViewRepresentable {
     }
 }
 
-/// 单页渲染控制器
+/// 单页渲染控制器（仿真翻页与左右平滑翻页使用）
 final class SinglePageContentViewController: UIViewController {
     let pageIndex: Int
     let totalPages: Int
@@ -319,16 +440,14 @@ final class SinglePageContentViewController: UIViewController {
 
     private let page: ReaderPage
     private let theme: ReaderTheme
-    private let horizontalMargin: CGFloat
-    private let verticalMargin: CGFloat
+    private let chrome: ReaderPageChromeConfig
     private let bookName: String
     private let chapterProgressText: String
 
     init(
         page: ReaderPage,
         theme: ReaderTheme,
-        horizontalMargin: CGFloat,
-        verticalMargin: CGFloat,
+        chrome: ReaderPageChromeConfig,
         layoutSignature: String,
         bookName: String,
         chapterProgressText: String
@@ -340,8 +459,7 @@ final class SinglePageContentViewController: UIViewController {
         self.chapterTitle = page.chapterTitle
         self.textLength = page.attributedText.length
         self.theme = theme
-        self.horizontalMargin = horizontalMargin
-        self.verticalMargin = verticalMargin
+        self.chrome = chrome
         self.bookName = bookName
         self.chapterProgressText = chapterProgressText
         super.init(nibName: nil, bundle: nil)
@@ -354,13 +472,9 @@ final class SinglePageContentViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = theme.uiBackgroundColor
 
-        let secondaryColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.72)
-
-        let headerLabel = UILabel()
-        headerLabel.text = page.pageIndex == 0 ? bookName : page.chapterTitle
-        headerLabel.font = .preferredFont(forTextStyle: .caption1)
-        headerLabel.textColor = secondaryColor
-        headerLabel.translatesAutoresizingMaskIntoConstraints = false
+        let secondaryColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.74)
+        let dividerColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.18)
+        let safe = view.safeAreaLayoutGuide
 
         let textView = UITextView()
         textView.attributedText = page.attributedText
@@ -371,44 +485,89 @@ final class SinglePageContentViewController: UIViewController {
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
         textView.translatesAutoresizingMaskIntoConstraints = false
-
-        let footerLeft = UILabel()
-        footerLeft.text = chapterProgressText
-        footerLeft.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        footerLeft.textColor = secondaryColor
-        footerLeft.translatesAutoresizingMaskIntoConstraints = false
-
-        let footerRight = UILabel()
-        footerRight.text = "\(page.pageIndex + 1) / \(page.totalPages)"
-        footerRight.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        footerRight.textColor = secondaryColor
-        footerRight.translatesAutoresizingMaskIntoConstraints = false
-
-        view.addSubview(headerLabel)
         view.addSubview(textView)
-        view.addSubview(footerLeft)
-        view.addSubview(footerRight)
 
-        let safe = view.safeAreaLayoutGuide
-        let topPad = max(6, verticalMargin * 0.5)
-        let bodyTopPad = max(10, verticalMargin * 0.75)
-        let bottomPad = max(6, verticalMargin * 0.5)
+        var constraints: [NSLayoutConstraint] = [
+            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
+            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight)
+        ]
 
-        NSLayoutConstraint.activate([
-            headerLabel.topAnchor.constraint(equalTo: safe.topAnchor, constant: topPad),
-            headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalMargin),
-            headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalMargin),
+        if chrome.showHeader {
+            let headerLabel = UILabel()
+            headerLabel.text = page.pageIndex == 0 ? bookName : page.chapterTitle
+            headerLabel.font = .preferredFont(forTextStyle: .caption1)
+            headerLabel.textColor = secondaryColor
+            headerLabel.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(headerLabel)
 
-            textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: bodyTopPad),
-            textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalMargin),
-            textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalMargin),
-            textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -bodyTopPad),
+            constraints.append(contentsOf: [
+                headerLabel.topAnchor.constraint(equalTo: safe.topAnchor, constant: max(6, chrome.marginTop * 0.45)),
+                headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
+                headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight)
+            ])
 
-            footerLeft.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalMargin),
-            footerLeft.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad),
+            if chrome.showHeaderFooterDivider {
+                let topDivider = UIView()
+                topDivider.backgroundColor = dividerColor
+                topDivider.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(topDivider)
+                constraints.append(contentsOf: [
+                    topDivider.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 5),
+                    topDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
+                    topDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
+                    topDivider.heightAnchor.constraint(equalToConstant: 0.5),
+                    textView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: max(8, chrome.marginTop * 0.55))
+                ])
+            } else {
+                constraints.append(textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: max(8, chrome.marginTop * 0.55)))
+            }
+        } else {
+            constraints.append(textView.topAnchor.constraint(equalTo: safe.topAnchor, constant: max(8, chrome.marginTop)))
+        }
 
-            footerRight.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalMargin),
-            footerRight.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad)
-        ])
+        if chrome.showFooter {
+            let footerLeft = UILabel()
+            footerLeft.text = ReaderChromeFormatter.leftFooterText(progressText: chapterProgressText, chrome: chrome)
+            footerLeft.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            footerLeft.textColor = secondaryColor
+            footerLeft.translatesAutoresizingMaskIntoConstraints = false
+
+            let footerRight = UILabel()
+            footerRight.text = "\(page.pageIndex + 1) / \(page.totalPages)"
+            footerRight.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            footerRight.textColor = secondaryColor
+            footerRight.translatesAutoresizingMaskIntoConstraints = false
+
+            view.addSubview(footerLeft)
+            view.addSubview(footerRight)
+
+            let bottomPad = max(6, chrome.marginBottom * 0.45)
+            constraints.append(contentsOf: [
+                footerLeft.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
+                footerLeft.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad),
+                footerRight.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
+                footerRight.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad)
+            ])
+
+            if chrome.showHeaderFooterDivider {
+                let bottomDivider = UIView()
+                bottomDivider.backgroundColor = dividerColor
+                bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(bottomDivider)
+                constraints.append(contentsOf: [
+                    bottomDivider.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -5),
+                    bottomDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
+                    bottomDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
+                    bottomDivider.heightAnchor.constraint(equalToConstant: 0.5),
+                    textView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -max(8, chrome.marginBottom * 0.55))
+                ])
+            } else {
+                constraints.append(textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -max(8, chrome.marginBottom * 0.55)))
+            }
+        } else {
+            constraints.append(textView.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -max(8, chrome.marginBottom)))
+        }
+
+        NSLayoutConstraint.activate(constraints)
     }
 }

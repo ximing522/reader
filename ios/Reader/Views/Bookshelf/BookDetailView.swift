@@ -49,7 +49,7 @@ struct BookDetailView: View {
         }
         .task {
             if !book.isLocal {
-                let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+                let actor = BookSourceStoreActor.shared(for: modelContext.container)
                 bookSource = await actor.fetchFullSource(url: book.origin)
             }
             await loadLocalChapters()

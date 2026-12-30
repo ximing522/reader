@@ -2,7 +2,9 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// 全局应用与阅读排版个性化配置（完整对齐安卓开源阅读 ReadBookConfig，UserDefaults 实时持久化）
+/// 全局应用与阅读排版个性化配置
+/// 完整对照安卓开源阅读 `gedoor/legado`（ReadBookConfig + TipConfig）补齐排版项，
+/// 默认排版采用 Apple Books 经典纸质阅读规范，所有修改均即时持久化至 UserDefaults 并实时生效。
 @Observable
 final class AppSettings {
     static let shared = AppSettings()
@@ -20,7 +22,7 @@ final class AppSettings {
         didSet { defaults.set(autoRefreshBookshelf, forKey: "autoRefreshBookshelf") }
     }
 
-    // MARK: - 阅读器排版与个性化设置（对齐 Legado ReadBookConfig）
+    // MARK: - 阅读器排版与个性化设置（对齐 Legado ReadBookConfig + Apple Books 默认值）
     var fontSize: Double {
         didSet { defaults.set(fontSize, forKey: "reader_fontSize") }
     }
@@ -36,12 +38,30 @@ final class AppSettings {
     var paragraphSpacing: Double {
         didSet { defaults.set(paragraphSpacing, forKey: "reader_paragraphSpacing") }
     }
+    // 四边独立页边距（对齐 Legado paddingLeft / paddingRight / paddingTop / paddingBottom）
+    var marginLeft: Double {
+        didSet { defaults.set(marginLeft, forKey: "reader_marginLeft") }
+    }
+    var marginRight: Double {
+        didSet { defaults.set(marginRight, forKey: "reader_marginRight") }
+    }
+    var marginTop: Double {
+        didSet { defaults.set(marginTop, forKey: "reader_marginTop") }
+    }
+    var marginBottom: Double {
+        didSet { defaults.set(marginBottom, forKey: "reader_marginBottom") }
+    }
+    /// 兼容属性：读写左右统一边距
     var horizontalMargin: Double {
-        didSet { defaults.set(horizontalMargin, forKey: "reader_horizontalMargin") }
+        get { (marginLeft + marginRight) / 2.0 }
+        set { marginLeft = newValue; marginRight = newValue }
     }
+    /// 兼容属性：读写上下统一边距
     var verticalMargin: Double {
-        didSet { defaults.set(verticalMargin, forKey: "reader_verticalMargin") }
+        get { (marginTop + marginBottom) / 2.0 }
+        set { marginTop = newValue; marginBottom = newValue }
     }
+
     var fontFamily: ReaderFontFamily {
         didSet { defaults.set(fontFamily.rawValue, forKey: "reader_fontFamily") }
     }
@@ -50,6 +70,10 @@ final class AppSettings {
     }
     var themeId: String {
         didSet { defaults.set(themeId, forKey: "reader_themeId") }
+    }
+    /// Apple Books 风格：默认跟随系统明暗自动切换暖纸/深夜墨
+    var followSystemAppearance: Bool {
+        didSet { defaults.set(followSystemAppearance, forKey: "reader_followSystemAppearance") }
     }
     var useCustomColors: Bool {
         didSet { defaults.set(useCustomColors, forKey: "reader_useCustomColors") }
@@ -63,8 +87,14 @@ final class AppSettings {
     var keepScreenAwake: Bool {
         didSet { defaults.set(keepScreenAwake, forKey: "reader_keepScreenAwake") }
     }
+    /// 首行缩进格数（0~4 全角空格，对齐 Legado paragraphIndent，默认 2 格）
+    var paragraphIndentCount: Int {
+        didSet { defaults.set(paragraphIndentCount, forKey: "reader_paragraphIndentCount") }
+    }
+    /// 兼容布尔属性
     var indentParagraph: Bool {
-        didSet { defaults.set(indentParagraph, forKey: "reader_indentParagraph") }
+        get { paragraphIndentCount > 0 }
+        set { paragraphIndentCount = newValue ? max(paragraphIndentCount, 2) : 0 }
     }
     var textJustified: Bool { // 两端对齐 vs 左对齐
         didSet { defaults.set(textJustified, forKey: "reader_textJustified") }
@@ -72,6 +102,33 @@ final class AppSettings {
     var titleAlignment: Int { // 0: 左对齐, 1: 居中, 2: 隐藏正文内章节标题
         didSet { defaults.set(titleAlignment, forKey: "reader_titleAlignment") }
     }
+    var titleSizeDelta: Double { // 标题相对正文增量（0~12pt，默认 +5pt）
+        didSet { defaults.set(titleSizeDelta, forKey: "reader_titleSizeDelta") }
+    }
+    var titleTopSpacing: Double { // 标题上间距（0~32pt）
+        didSet { defaults.set(titleTopSpacing, forKey: "reader_titleTopSpacing") }
+    }
+    var titleBottomSpacing: Double { // 标题下间距（6~36pt）
+        didSet { defaults.set(titleBottomSpacing, forKey: "reader_titleBottomSpacing") }
+    }
+
+    // MARK: - 页眉与页脚个性化（对齐 Legado TipConfig + Apple Books 极简默认）
+    var showHeader: Bool {
+        didSet { defaults.set(showHeader, forKey: "reader_showHeader") }
+    }
+    var showFooter: Bool {
+        didSet { defaults.set(showFooter, forKey: "reader_showFooter") }
+    }
+    var showFooterTime: Bool {
+        didSet { defaults.set(showFooterTime, forKey: "reader_showFooterTime") }
+    }
+    var showFooterBattery: Bool {
+        didSet { defaults.set(showFooterBattery, forKey: "reader_showFooterBattery") }
+    }
+    var showHeaderFooterDivider: Bool {
+        didSet { defaults.set(showHeaderFooterDivider, forKey: "reader_showHeaderFooterDivider") }
+    }
+
     var hideStatusBar: Bool {
         didSet { defaults.set(hideStatusBar, forKey: "reader_hideStatusBar") }
     }
@@ -89,6 +146,15 @@ final class AppSettings {
     }
     var exactSearchOnly: Bool {
         didSet { defaults.set(exactSearchOnly, forKey: "search_exactOnly") }
+    }
+
+    /// 5 套可自定义保存的排版方案槽位（对齐 Legado ReadBookConfig 风格列表）
+    var savedStylePresets: [SavedReaderStylePreset] {
+        didSet {
+            if let data = try? JSONEncoder().encode(savedStylePresets) {
+                defaults.set(data, forKey: "reader_savedStylePresets")
+            }
+        }
     }
 
     // MARK: - 听书 TTS 设置
@@ -123,28 +189,55 @@ final class AppSettings {
         self.bookshelfSort = BookshelfSortOrder(rawValue: defaults.string(forKey: "bookshelfSort") ?? BookshelfSortOrder.lastRead.rawValue) ?? .lastRead
         self.autoRefreshBookshelf = defaults.object(forKey: "autoRefreshBookshelf") as? Bool ?? false
 
+        // Apple Books 经典纸质阅读默认参数
         let storedFontSize = defaults.double(forKey: "reader_fontSize")
         self.fontSize = storedFontSize > 0 ? storedFontSize : 19.0
         self.fontWeightLevel = defaults.integer(forKey: "reader_fontWeightLevel")
         let storedLineSpacing = defaults.object(forKey: "reader_lineSpacing") as? Double
-        self.lineSpacing = storedLineSpacing ?? 10.0
-        self.letterSpacing = defaults.double(forKey: "reader_letterSpacing")
+        self.lineSpacing = storedLineSpacing ?? 11.0
+        let storedLetterSpacing = defaults.object(forKey: "reader_letterSpacing") as? Double
+        self.letterSpacing = storedLetterSpacing ?? 0.2
         let storedParaSpacing = defaults.object(forKey: "reader_paragraphSpacing") as? Double
-        self.paragraphSpacing = storedParaSpacing ?? 12.0
-        let storedMargin = defaults.double(forKey: "reader_horizontalMargin")
-        self.horizontalMargin = storedMargin > 0 ? storedMargin : 22.0
-        let storedVMargin = defaults.double(forKey: "reader_verticalMargin")
-        self.verticalMargin = storedVMargin > 0 ? storedVMargin : 14.0
+        self.paragraphSpacing = storedParaSpacing ?? 14.0
+
+        let legacyH = defaults.double(forKey: "reader_horizontalMargin")
+        let legacyV = defaults.double(forKey: "reader_verticalMargin")
+        let defaultH = legacyH > 0 ? legacyH : 24.0
+        let defaultV = legacyV > 0 ? legacyV : 18.0
+        self.marginLeft = (defaults.object(forKey: "reader_marginLeft") as? Double) ?? defaultH
+        self.marginRight = (defaults.object(forKey: "reader_marginRight") as? Double) ?? defaultH
+        self.marginTop = (defaults.object(forKey: "reader_marginTop") as? Double) ?? defaultV
+        self.marginBottom = (defaults.object(forKey: "reader_marginBottom") as? Double) ?? defaultV
+
         self.fontFamily = ReaderFontFamily(rawValue: defaults.string(forKey: "reader_fontFamily") ?? ReaderFontFamily.system.rawValue) ?? .system
         self.pageTurnMode = PageTurnMode(rawValue: defaults.string(forKey: "reader_pageTurnMode") ?? PageTurnMode.curl.rawValue) ?? .curl
         self.themeId = defaults.string(forKey: "reader_themeId") ?? "paper"
+        self.followSystemAppearance = defaults.object(forKey: "reader_followSystemAppearance") as? Bool ?? true
         self.useCustomColors = defaults.bool(forKey: "reader_useCustomColors")
-        self.customBgHex = defaults.string(forKey: "reader_customBgHex") ?? "#F7F3E9"
-        self.customTextHex = defaults.string(forKey: "reader_customTextHex") ?? "#26231F"
+        self.customBgHex = defaults.string(forKey: "reader_customBgHex") ?? "#FAF7F0"
+        self.customTextHex = defaults.string(forKey: "reader_customTextHex") ?? "#24211D"
         self.keepScreenAwake = defaults.object(forKey: "reader_keepScreenAwake") as? Bool ?? true
-        self.indentParagraph = defaults.object(forKey: "reader_indentParagraph") as? Bool ?? true
+
+        if let storedIndentCount = defaults.object(forKey: "reader_paragraphIndentCount") as? Int {
+            self.paragraphIndentCount = storedIndentCount
+        } else if let legacyIndent = defaults.object(forKey: "reader_indentParagraph") as? Bool {
+            self.paragraphIndentCount = legacyIndent ? 2 : 0
+        } else {
+            self.paragraphIndentCount = 2
+        }
+
         self.textJustified = defaults.object(forKey: "reader_textJustified") as? Bool ?? true
         self.titleAlignment = defaults.integer(forKey: "reader_titleAlignment")
+        self.titleSizeDelta = (defaults.object(forKey: "reader_titleSizeDelta") as? Double) ?? 5.0
+        self.titleTopSpacing = (defaults.object(forKey: "reader_titleTopSpacing") as? Double) ?? 8.0
+        self.titleBottomSpacing = (defaults.object(forKey: "reader_titleBottomSpacing") as? Double) ?? 18.0
+
+        self.showHeader = defaults.object(forKey: "reader_showHeader") as? Bool ?? true
+        self.showFooter = defaults.object(forKey: "reader_showFooter") as? Bool ?? true
+        self.showFooterTime = defaults.object(forKey: "reader_showFooterTime") as? Bool ?? false
+        self.showFooterBattery = defaults.object(forKey: "reader_showFooterBattery") as? Bool ?? false
+        self.showHeaderFooterDivider = defaults.object(forKey: "reader_showHeaderFooterDivider") as? Bool ?? false
+
         self.hideStatusBar = defaults.object(forKey: "reader_hideStatusBar") as? Bool ?? true
         self.chineseConvertMode = defaults.integer(forKey: "reader_chineseConvertMode")
         self.followSystemBrightness = defaults.object(forKey: "reader_followSystemBrightness") as? Bool ?? true
@@ -153,6 +246,14 @@ final class AppSettings {
         let storedInterval = defaults.double(forKey: "reader_autoPageInterval")
         self.autoPageInterval = storedInterval > 0 ? storedInterval : 8.0
         self.exactSearchOnly = defaults.bool(forKey: "search_exactOnly")
+
+        if let data = defaults.data(forKey: "reader_savedStylePresets"),
+           let decoded = try? JSONDecoder().decode([SavedReaderStylePreset].self, from: data),
+           !decoded.isEmpty {
+            self.savedStylePresets = decoded
+        } else {
+            self.savedStylePresets = Self.defaultStylePresets()
+        }
 
         let storedRate = defaults.float(forKey: "tts_rate")
         self.ttsRate = storedRate > 0 ? storedRate : 0.52
@@ -166,9 +267,9 @@ final class AppSettings {
         self.searchHistory = defaults.stringArray(forKey: "search_history") ?? []
     }
 
-    /// 排版配置签名：任意排版参数变化即刻变更，供阅读器 `.onChange` 实时重排生效
+    /// 排版配置签名：任意排版/配色/页眉页脚参数变化即刻变更，供阅读器 `.onChange` 实时重排生效
     var layoutSignature: String {
-        "\(fontFamily.rawValue)|\(fontWeightLevel)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(letterSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(horizontalMargin))|\(Int(verticalMargin))|\(indentParagraph)|\(textJustified)|\(titleAlignment)|\(themeId)|\(useCustomColors)|\(customBgHex)|\(customTextHex)|\(chineseConvertMode)"
+        "\(fontFamily.rawValue)|\(fontWeightLevel)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(letterSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(marginLeft))|\(Int(marginRight))|\(Int(marginTop))|\(Int(marginBottom))|\(paragraphIndentCount)|\(textJustified)|\(titleAlignment)|\(Int(titleSizeDelta * 10))|\(Int(titleTopSpacing))|\(Int(titleBottomSpacing))|\(showHeader)|\(showFooter)|\(showFooterTime)|\(showFooterBattery)|\(showHeaderFooterDivider)|\(themeId)|\(followSystemAppearance)|\(useCustomColors)|\(customBgHex)|\(customTextHex)|\(chineseConvertMode)"
     }
 
     var activeTheme: ReaderTheme {
@@ -186,11 +287,24 @@ final class AppSettings {
         return ReaderTheme.byId(themeId)
     }
 
+    /// 结合系统明暗外观解析实际阅读主题（支持 Apple Books 风格自动日夜切换）
+    func resolvedTheme(for colorScheme: ColorScheme) -> ReaderTheme {
+        if followSystemAppearance && !useCustomColors {
+            if colorScheme == .dark {
+                return activeTheme.isDark ? activeTheme : ReaderTheme.byId("night")
+            } else {
+                return activeTheme.isDark ? ReaderTheme.byId("paper") : activeTheme
+            }
+        }
+        return activeTheme
+    }
+
     var isNightTheme: Bool {
         activeTheme.isDark
     }
 
     func toggleNightMode() {
+        followSystemAppearance = false
         useCustomColors = false
         if isNightTheme {
             themeId = "paper"
@@ -203,17 +317,161 @@ final class AppSettings {
         fontFamily = .system
         fontWeightLevel = 0
         fontSize = 19.0
-        lineSpacing = 10.0
-        letterSpacing = 0.0
-        paragraphSpacing = 12.0
-        horizontalMargin = 22.0
-        verticalMargin = 14.0
-        indentParagraph = true
+        lineSpacing = 11.0
+        letterSpacing = 0.2
+        paragraphSpacing = 14.0
+        marginLeft = 24.0
+        marginRight = 24.0
+        marginTop = 18.0
+        marginBottom = 18.0
+        paragraphIndentCount = 2
         textJustified = true
         titleAlignment = 0
+        titleSizeDelta = 5.0
+        titleTopSpacing = 8.0
+        titleBottomSpacing = 18.0
+        showHeader = true
+        showFooter = true
+        showFooterTime = false
+        showFooterBattery = false
+        showHeaderFooterDivider = false
+        followSystemAppearance = true
         useCustomColors = false
         themeId = "paper"
         chineseConvertMode = 0
+    }
+
+    /// 将当前排版与主题保存到指定风格槽位（0~4）
+    func saveCurrentStyle(toSlot slotId: Int, customName: String? = nil) {
+        var list = savedStylePresets
+        let name = customName ?? list.first(where: { $0.id == slotId })?.name ?? "风格 \(slotId + 1)"
+        let snapshot = SavedReaderStylePreset(
+            id: slotId,
+            name: name,
+            fontFamilyRaw: fontFamily.rawValue,
+            fontWeightLevel: fontWeightLevel,
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            letterSpacing: letterSpacing,
+            paragraphSpacing: paragraphSpacing,
+            marginLeft: marginLeft,
+            marginRight: marginRight,
+            marginTop: marginTop,
+            marginBottom: marginBottom,
+            paragraphIndentCount: paragraphIndentCount,
+            textJustified: textJustified,
+            titleAlignment: titleAlignment,
+            titleSizeDelta: titleSizeDelta,
+            titleTopSpacing: titleTopSpacing,
+            titleBottomSpacing: titleBottomSpacing,
+            themeId: themeId,
+            useCustomColors: useCustomColors,
+            customBgHex: customBgHex,
+            customTextHex: customTextHex,
+            followSystemAppearance: followSystemAppearance,
+            showHeader: showHeader,
+            showFooter: showFooter,
+            showFooterTime: showFooterTime,
+            showFooterBattery: showFooterBattery,
+            showHeaderFooterDivider: showHeaderFooterDivider
+        )
+        if let idx = list.firstIndex(where: { $0.id == slotId }) {
+            list[idx] = snapshot
+        } else {
+            list.append(snapshot)
+            list.sort { $0.id < $1.id }
+        }
+        savedStylePresets = list
+    }
+
+    /// 一键应用已保存的排版风格槽位并即时生效
+    func applyStylePreset(_ preset: SavedReaderStylePreset) {
+        fontFamily = ReaderFontFamily(rawValue: preset.fontFamilyRaw) ?? .system
+        fontWeightLevel = preset.fontWeightLevel
+        fontSize = preset.fontSize
+        lineSpacing = preset.lineSpacing
+        letterSpacing = preset.letterSpacing
+        paragraphSpacing = preset.paragraphSpacing
+        marginLeft = preset.marginLeft
+        marginRight = preset.marginRight
+        marginTop = preset.marginTop
+        marginBottom = preset.marginBottom
+        paragraphIndentCount = preset.paragraphIndentCount
+        textJustified = preset.textJustified
+        titleAlignment = preset.titleAlignment
+        titleSizeDelta = preset.titleSizeDelta
+        titleTopSpacing = preset.titleTopSpacing
+        titleBottomSpacing = preset.titleBottomSpacing
+        themeId = preset.themeId
+        useCustomColors = preset.useCustomColors
+        customBgHex = preset.customBgHex
+        customTextHex = preset.customTextHex
+        followSystemAppearance = preset.followSystemAppearance
+        showHeader = preset.showHeader
+        showFooter = preset.showFooter
+        showFooterTime = preset.showFooterTime
+        showFooterBattery = preset.showFooterBattery
+        showHeaderFooterDivider = preset.showHeaderFooterDivider
+    }
+
+    private static func defaultStylePresets() -> [SavedReaderStylePreset] {
+        [
+            SavedReaderStylePreset(
+                id: 0, name: "苹果暖纸",
+                fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
+                fontSize: 19, lineSpacing: 11, letterSpacing: 0.2, paragraphSpacing: 14,
+                marginLeft: 24, marginRight: 24, marginTop: 18, marginBottom: 18,
+                paragraphIndentCount: 2, textJustified: true,
+                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
+                themeId: "paper", useCustomColors: false, customBgHex: "#FAF7F0", customTextHex: "#24211D",
+                followSystemAppearance: true, showHeader: true, showFooter: true,
+                showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: false
+            ),
+            SavedReaderStylePreset(
+                id: 1, name: "典雅宋体",
+                fontFamilyRaw: ReaderFontFamily.songti.rawValue, fontWeightLevel: 0,
+                fontSize: 20, lineSpacing: 12, letterSpacing: 0.4, paragraphSpacing: 16,
+                marginLeft: 26, marginRight: 26, marginTop: 20, marginBottom: 20,
+                paragraphIndentCount: 2, textJustified: true,
+                titleAlignment: 1, titleSizeDelta: 6, titleTopSpacing: 12, titleBottomSpacing: 22,
+                themeId: "calm", useCustomColors: false, customBgHex: "#EFE6D5", customTextHex: "#332B22",
+                followSystemAppearance: false, showHeader: true, showFooter: true,
+                showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: true
+            ),
+            SavedReaderStylePreset(
+                id: 2, name: "护眼豆沙",
+                fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
+                fontSize: 19, lineSpacing: 11, letterSpacing: 0.2, paragraphSpacing: 14,
+                marginLeft: 22, marginRight: 22, marginTop: 16, marginBottom: 16,
+                paragraphIndentCount: 2, textJustified: true,
+                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 16,
+                themeId: "focus", useCustomColors: false, customBgHex: "#DDE8D8", customTextHex: "#223022",
+                followSystemAppearance: false, showHeader: true, showFooter: true,
+                showFooterTime: true, showFooterBattery: true, showHeaderFooterDivider: false
+            ),
+            SavedReaderStylePreset(
+                id: 3, name: "大字舒适",
+                fontFamilyRaw: ReaderFontFamily.heiti.rawValue, fontWeightLevel: 1,
+                fontSize: 23, lineSpacing: 14, letterSpacing: 0.4, paragraphSpacing: 18,
+                marginLeft: 20, marginRight: 20, marginTop: 16, marginBottom: 16,
+                paragraphIndentCount: 2, textJustified: false,
+                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
+                themeId: "original", useCustomColors: false, customBgHex: "#FFFFFF", customTextHex: "#1D1D1F",
+                followSystemAppearance: true, showHeader: true, showFooter: true,
+                showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: false
+            ),
+            SavedReaderStylePreset(
+                id: 4, name: "深夜沉浸",
+                fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
+                fontSize: 19, lineSpacing: 11, letterSpacing: 0.2, paragraphSpacing: 14,
+                marginLeft: 24, marginRight: 24, marginTop: 18, marginBottom: 18,
+                paragraphIndentCount: 2, textJustified: true,
+                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
+                themeId: "night", useCustomColors: false, customBgHex: "#1C1C1E", customTextHex: "#D1D1D6",
+                followSystemAppearance: false, showHeader: true, showFooter: true,
+                showFooterTime: true, showFooterBattery: false, showHeaderFooterDivider: false
+            )
+        ]
     }
 
     func addSearchHistory(_ keyword: String) {

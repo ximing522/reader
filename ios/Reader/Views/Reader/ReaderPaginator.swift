@@ -1,4 +1,31 @@
+import SwiftUI
 import UIKit
+
+/// 页眉、页脚与四边页边距渲染配置（跨翻页模式复用，对齐 Legado TipConfig + 四边独立边距）
+struct ReaderPageChromeConfig: Sendable, Equatable {
+    let marginLeft: CGFloat
+    let marginRight: CGFloat
+    let marginTop: CGFloat
+    let marginBottom: CGFloat
+    let showHeader: Bool
+    let showFooter: Bool
+    let showFooterTime: Bool
+    let showFooterBattery: Bool
+    let showHeaderFooterDivider: Bool
+
+    @MainActor
+    init(from settings: AppSettings) {
+        self.marginLeft = CGFloat(settings.marginLeft)
+        self.marginRight = CGFloat(settings.marginRight)
+        self.marginTop = CGFloat(settings.marginTop)
+        self.marginBottom = CGFloat(settings.marginBottom)
+        self.showHeader = settings.showHeader
+        self.showFooter = settings.showFooter
+        self.showFooterTime = settings.showFooterTime
+        self.showFooterBattery = settings.showFooterBattery
+        self.showHeaderFooterDivider = settings.showHeaderFooterDivider
+    }
+}
 
 /// 跨线程安全的排版参数快照（供后台线程执行 TextKit 分页，绝不阻塞主线程）
 struct ReaderTypographySnapshot: Sendable, Hashable {
@@ -8,27 +35,41 @@ struct ReaderTypographySnapshot: Sendable, Hashable {
     let lineSpacing: Double
     let letterSpacing: Double
     let paragraphSpacing: Double
-    let horizontalMargin: Double
-    let verticalMargin: Double
-    let indentParagraph: Bool
+    let marginLeft: Double
+    let marginRight: Double
+    let marginTop: Double
+    let marginBottom: Double
+    let paragraphIndentCount: Int
     let textJustified: Bool
     let titleAlignment: Int
+    let titleSizeDelta: Double
+    let titleTopSpacing: Double
+    let titleBottomSpacing: Double
+    let showHeader: Bool
+    let showFooter: Bool
     let textHex: String
 
     @MainActor
-    init(from settings: AppSettings) {
+    init(from settings: AppSettings, resolvedTheme: ReaderTheme? = nil) {
         self.fontFamilyRaw = settings.fontFamily.rawValue
         self.fontWeightLevel = settings.fontWeightLevel
         self.fontSize = settings.fontSize
         self.lineSpacing = settings.lineSpacing
         self.letterSpacing = settings.letterSpacing
         self.paragraphSpacing = settings.paragraphSpacing
-        self.horizontalMargin = settings.horizontalMargin
-        self.verticalMargin = settings.verticalMargin
-        self.indentParagraph = settings.indentParagraph
+        self.marginLeft = settings.marginLeft
+        self.marginRight = settings.marginRight
+        self.marginTop = settings.marginTop
+        self.marginBottom = settings.marginBottom
+        self.paragraphIndentCount = settings.paragraphIndentCount
         self.textJustified = settings.textJustified
         self.titleAlignment = settings.titleAlignment
-        self.textHex = settings.activeTheme.textHex
+        self.titleSizeDelta = settings.titleSizeDelta
+        self.titleTopSpacing = settings.titleTopSpacing
+        self.titleBottomSpacing = settings.titleBottomSpacing
+        self.showHeader = settings.showHeader
+        self.showFooter = settings.showFooter
+        self.textHex = (resolvedTheme ?? settings.activeTheme).textHex
     }
 }
 
@@ -62,20 +103,28 @@ enum ReaderPaginator {
         viewportSize: CGSize,
         config: ReaderTypographySnapshot
     ) -> [ReaderPage] {
-        let horizontalInset = CGFloat(config.horizontalMargin)
-        let verticalInset = CGFloat(config.verticalMargin)
-        let textWidth = max(120, viewportSize.width - horizontalInset * 2)
-        let textHeight = max(160, viewportSize.height - 96 - verticalInset * 2)
+        let leftInset = CGFloat(config.marginLeft)
+        let rightInset = CGFloat(config.marginRight)
+        let topInset = CGFloat(config.marginTop)
+        let bottomInset = CGFloat(config.marginBottom)
+
+        // 按是否显示页眉/页脚动态计算正文容器高度，避免文字被裁剪或留白过多
+        let headerReserve: CGFloat = config.showHeader ? 34 : 8
+        let footerReserve: CGFloat = config.showFooter ? 34 : 8
+        let safeReserve: CGFloat = 40
+        let textWidth = max(120, viewportSize.width - leftInset - rightInset)
+        let textHeight = max(160, viewportSize.height - safeReserve - headerReserve - footerReserve - topInset - bottomInset)
         let containerSize = CGSize(width: textWidth, height: textHeight)
 
         let family = ReaderFontFamily(rawValue: config.fontFamilyRaw) ?? .system
         let textColor = UIColor(hex: config.textHex)
-        let titleFont = family.uiFont(size: CGFloat(config.fontSize + 5), weight: .bold)
+        let titleFont = family.uiFont(size: CGFloat(config.fontSize + config.titleSizeDelta), weight: .bold)
         let bodyFont = family.uiFont(size: CGFloat(config.fontSize), weightLevel: config.fontWeightLevel)
 
         let titlePara = NSMutableParagraphStyle()
         titlePara.lineSpacing = 6
-        titlePara.paragraphSpacing = CGFloat(config.paragraphSpacing + 14)
+        titlePara.paragraphSpacingBefore = CGFloat(config.titleTopSpacing)
+        titlePara.paragraphSpacing = CGFloat(config.titleBottomSpacing)
         titlePara.alignment = config.titleAlignment == 1 ? .center : .left
 
         let bodyPara = NSMutableParagraphStyle()
@@ -97,7 +146,7 @@ enum ReaderPaginator {
             ))
         }
 
-        let formattedBody = ContentPurifier.formatParagraphs(bodyText, indent: config.indentParagraph)
+        let formattedBody = ContentPurifier.formatParagraphs(bodyText, indentCount: config.paragraphIndentCount)
         fullAttr.append(NSAttributedString(
             string: formattedBody.isEmpty ? "本章暂无正文内容" : formattedBody,
             attributes: [

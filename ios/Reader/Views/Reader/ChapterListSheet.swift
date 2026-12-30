@@ -15,8 +15,13 @@ struct ChapterListSheet: View {
     @State private var activeTab: Int = 0 // 0: 目录, 1: 书签
     @State private var searchText: String = ""
     @State private var isReversed: Bool = false
-    @State private var displayedChapters: [ChapterSummary] = []
+    @State private var filteredChapters: [ChapterSummary]? = nil
     @State private var filterTask: Task<Void, Never>? = nil
+
+    /// 未筛选且正序时零拷贝直接复用原数组，保证 5000+ 章目录首帧 0ms 瞬开
+    private var displayedChapters: [ChapterSummary] {
+        filteredChapters ?? chapters
+    }
 
     private var bookBookmarks: [BookmarkRecord] {
         allBookmarks.filter { $0.bookUrl == book.bookUrl }
@@ -62,8 +67,7 @@ struct ChapterListSheet: View {
                         }
                         .listStyle(.plain)
                         .onAppear {
-                            rebuildDisplayedChapters(debounce: false)
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            DispatchQueue.main.async {
                                 proxy.scrollTo(currentIndex, anchor: .center)
                             }
                         }
@@ -131,9 +135,13 @@ struct ChapterListSheet: View {
 
     private func rebuildDisplayedChapters(debounce: Bool) {
         filterTask?.cancel()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !isReversed && query.isEmpty {
+            filteredChapters = nil
+            return
+        }
         let sourceList = chapters
         let reversed = isReversed
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         filterTask = Task.detached(priority: .userInitiated) {
             if debounce {
@@ -146,7 +154,7 @@ struct ChapterListSheet: View {
             }
             if Task.isCancelled { return }
             await MainActor.run {
-                self.displayedChapters = result
+                self.filteredChapters = result
             }
         }
     }

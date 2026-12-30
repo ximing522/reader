@@ -21,6 +21,15 @@ final class ImageCacheService: @unchecked Sendable {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         self.cacheDir = caches.appendingPathComponent("CoverImageCache", isDirectory: true)
         try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+
+        // 系统内存紧张时自动释放 L1 内存缓存（L2 磁盘缓存保留），避免闪退
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.memoryCache.removeAllObjects()
+        }
     }
 
     /// 同步命中 L1 内存缓存（在 SwiftUI init/body 首帧零闪烁直接渲染）
@@ -64,6 +73,35 @@ final class ImageCacheService: @unchecked Sendable {
         ioQueue.async(flags: .barrier) { [cacheDir] in
             try? FileManager.default.removeItem(at: cacheDir)
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        }
+    }
+
+    /// 后台预热一批封面缩略图至 L1 内存缓存（限 4 并发低优先级，让书架与搜索结果滚入视口前零闪烁直接命中）
+    func prefetch(sources: [String], maxPixelSize: CGFloat = 320) {
+        let pending = sources
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && memoryCachedImage(for: $0) == nil }
+        guard !pending.isEmpty else { return }
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let targets = Array(pending.prefix(24))
+            var idx = 0
+            let maxConcurrent = 4
+            await withTaskGroup(of: Void.self) { group in
+                while idx < min(maxConcurrent, targets.count) {
+                    let src = targets[idx]
+                    idx += 1
+                    group.addTask { _ = await self.loadImage(source: src, maxPixelSize: maxPixelSize) }
+                }
+                while await group.next() != nil {
+                    if idx < targets.count {
+                        let src = targets[idx]
+                        idx += 1
+                        group.addTask { _ = await self.loadImage(source: src, maxPixelSize: maxPixelSize) }
+                    }
+                }
+            }
         }
     }
 

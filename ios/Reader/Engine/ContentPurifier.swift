@@ -87,8 +87,8 @@ enum ContentPurifier {
         return mutable as String
     }
 
-    /// 格式化阅读段落（段首两格缩进 + 清理多余空行）
-    static func formatParagraphs(_ raw: String, indent: Bool) -> String {
+    /// 格式化阅读段落（支持 0~4 格全角缩进，完整对齐 Legado paragraphIndent，并清理多余空行）
+    static func formatParagraphs(_ raw: String, indentCount: Int) -> String {
         let lines = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -96,10 +96,16 @@ enum ContentPurifier {
             .map { $0.trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\u{3000}\u{00A0}"))) }
             .filter { !$0.isEmpty }
 
-        if indent {
-            return lines.map { "　　" + $0 }.joined(separator: "\n")
-        } else {
+        let safeCount = max(0, min(indentCount, 4))
+        guard safeCount > 0 else {
             return lines.joined(separator: "\n")
         }
+        let prefix = String(repeating: "　", count: safeCount)
+        return lines.map { prefix + $0 }.joined(separator: "\n")
+    }
+
+    /// 兼容旧布尔接口（true 等价于两格缩进）
+    static func formatParagraphs(_ raw: String, indent: Bool) -> String {
+        formatParagraphs(raw, indentCount: indent ? 2 : 0)
     }
 }

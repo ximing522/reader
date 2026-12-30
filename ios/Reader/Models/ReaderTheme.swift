@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 阅读主题配色预设（参考 Apple 图书 Apple Books 纸感主题体系 + 护眼/夜间）
+/// 阅读主题配色预设（默认遵循 Apple Books 纸感配色体系，完整兼顾护眼与夜间模式）
 struct ReaderTheme: Identifiable, Hashable {
     let id: String
     let name: String
@@ -18,12 +18,12 @@ struct ReaderTheme: Identifiable, Hashable {
     var uiTextColor: UIColor { UIColor(hex: textHex) }
 
     static let presets: [ReaderTheme] = [
-        ReaderTheme(id: "paper", name: "纸张", subtitle: "Apple Books 经典暖纸", backgroundHex: "#F7F3E9", textHex: "#26231F", secondaryTextHex: "#7A7368", isDark: false),
-        ReaderTheme(id: "original", name: "原色白", subtitle: "纯净清晰纸白", backgroundHex: "#FFFFFF", textHex: "#1D1D1F", secondaryTextHex: "#6E6E73", isDark: false),
+        ReaderTheme(id: "paper", name: "纸张", subtitle: "Apple Books 经典暖纸", backgroundHex: "#FAF7F0", textHex: "#24211D", secondaryTextHex: "#787166", isDark: false),
+        ReaderTheme(id: "original", name: "原色白", subtitle: "Apple Books 纯净纸白", backgroundHex: "#FFFFFF", textHex: "#1D1D1F", secondaryTextHex: "#6E6E73", isDark: false),
         ReaderTheme(id: "calm", name: "羊皮纸", subtitle: "柔和暖杏色", backgroundHex: "#EFE6D5", textHex: "#332B22", secondaryTextHex: "#7E7060", isDark: false),
         ReaderTheme(id: "focus", name: "护眼绿", subtitle: "柔和豆沙纸", backgroundHex: "#DDE8D8", textHex: "#223022", secondaryTextHex: "#556855", isDark: false),
         ReaderTheme(id: "quiet", name: "静谧灰", subtitle: "低对比暗灰", backgroundHex: "#464649", textHex: "#E5E5EA", secondaryTextHex: "#AEAEB2", isDark: true),
-        ReaderTheme(id: "night", name: "深夜墨", subtitle: "舒适夜间阅读", backgroundHex: "#1C1C1E", textHex: "#C7C7CC", secondaryTextHex: "#8E8E93", isDark: true),
+        ReaderTheme(id: "night", name: "深夜墨", subtitle: "Apple Books 深色阅读", backgroundHex: "#1C1C1E", textHex: "#D1D1D6", secondaryTextHex: "#8E8E93", isDark: true),
         ReaderTheme(id: "oled", name: "纯黑", subtitle: "OLED 极致护眼", backgroundHex: "#000000", textHex: "#B0B0B8", secondaryTextHex: "#6E6E73", isDark: true)
     ]
 
@@ -33,20 +33,23 @@ struct ReaderTheme: Identifiable, Hashable {
     }
 }
 
+/// 5 种阅读翻页模式（完整对齐安卓开源阅读 Legado pageAnim 0~4）
 enum PageTurnMode: String, CaseIterable, Identifiable {
     case curl = "curl"
     case cover = "cover"
     case slide = "slide"
     case scroll = "scroll"
+    case none = "none"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .curl: return "仿真翻页"
-        case .cover: return "覆盖翻页"
-        case .slide: return "左右平滑"
-        case .scroll: return "上下滚动"
+        case .curl: return "仿真"
+        case .cover: return "覆盖"
+        case .slide: return "平移"
+        case .scroll: return "滚动"
+        case .none: return "无动画"
         }
     }
 
@@ -56,6 +59,7 @@ enum PageTurnMode: String, CaseIterable, Identifiable {
         case .cover: return "square.stack.fill"
         case .slide: return "rectangle.portrait.on.rectangle.portrait"
         case .scroll: return "scroll"
+        case .none: return "bolt.fill"
         }
     }
 }
@@ -75,6 +79,7 @@ enum BookshelfSortOrder: String, CaseIterable, Identifiable {
 
 enum ReaderFontFamily: String, CaseIterable, Identifiable {
     case system = "系统默认"
+    case serif = "书卷衬线"
     case songti = "宋体"
     case kaiti = "楷体"
     case yuanti = "圆体"
@@ -87,6 +92,12 @@ enum ReaderFontFamily: String, CaseIterable, Identifiable {
         switch self {
         case .system:
             return UIFont.systemFont(ofSize: size, weight: weight)
+        case .serif:
+            let base = UIFont.systemFont(ofSize: size, weight: weight)
+            if let desc = base.fontDescriptor.withDesign(.serif) {
+                return UIFont(descriptor: desc, size: size)
+            }
+            return UIFont(name: "STSongti-SC-Regular", size: size) ?? base
         case .songti:
             let name = weightLevel >= 2 ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
             return UIFont(name: name, size: size)
@@ -119,6 +130,38 @@ enum ReaderFontFamily: String, CaseIterable, Identifiable {
     }
 }
 
+/// Legado ReadBookConfig 风格槽位（允许用户保存/一键切换多套排版+配色方案）
+struct SavedReaderStylePreset: Codable, Identifiable, Equatable {
+    var id: Int // 0...4
+    var name: String
+    var fontFamilyRaw: String
+    var fontWeightLevel: Int
+    var fontSize: Double
+    var lineSpacing: Double
+    var letterSpacing: Double
+    var paragraphSpacing: Double
+    var marginLeft: Double
+    var marginRight: Double
+    var marginTop: Double
+    var marginBottom: Double
+    var paragraphIndentCount: Int
+    var textJustified: Bool
+    var titleAlignment: Int
+    var titleSizeDelta: Double
+    var titleTopSpacing: Double
+    var titleBottomSpacing: Double
+    var themeId: String
+    var useCustomColors: Bool
+    var customBgHex: String
+    var customTextHex: String
+    var followSystemAppearance: Bool
+    var showHeader: Bool
+    var showFooter: Bool
+    var showFooterTime: Bool
+    var showFooterBattery: Bool
+    var showHeaderFooterDivider: Bool
+}
+
 // MARK: - Color Hex 工具扩展
 
 extension Color {
@@ -131,7 +174,7 @@ extension Color {
         case 6:
             (r, g, b) = ((int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
         default:
-            (r, g, b) = (247, 243, 233)
+            (r, g, b) = (250, 247, 240)
         }
         self.init(.sRGB, red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255, opacity: 1)
     }

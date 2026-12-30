@@ -104,7 +104,7 @@ struct ChangeSourceSheet: View {
     private func startSearch() async {
         candidates = []
         isSearching = true
-        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let actor = BookSourceStoreActor.shared(for: modelContext.container)
         let sources = await actor.fetchEnabledFullSources()
         await WebBookService.shared.findAlternativeSources(
             bookName: book.name,
@@ -123,7 +123,7 @@ struct ChangeSourceSheet: View {
     }
 
     private func switchTo(_ target: SearchBookItem) async {
-        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let actor = BookSourceStoreActor.shared(for: modelContext.container)
         guard let source = await actor.fetchFullSource(url: target.origin) else { return }
 
         isSwitching = true

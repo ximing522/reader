@@ -382,7 +382,7 @@ struct DiscoverView: View {
     // MARK: - 后台异步发现与搜索
 
     private func loadExploreSummaries() async {
-        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let actor = BookSourceStoreActor.shared(for: modelContext.container)
         let list = await actor.fetchExploreSourceSummaries(filter: exploreFilter)
         await MainActor.run {
             self.exploreSummaries = list
@@ -401,7 +401,7 @@ struct DiscoverView: View {
             expandedSourceUrls.insert(url)
         }
         if expandedKindsCache[url] == nil {
-            let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+            let actor = BookSourceStoreActor.shared(for: modelContext.container)
             Task.detached {
                 guard let full = await actor.fetchFullSource(url: url) else { return }
                 let kinds = full.parseExploreKinds()
@@ -427,7 +427,7 @@ struct DiscoverView: View {
         let aggregator = SearchResultAggregator(query: q)
 
         searchTask = Task {
-            let actor = BookSourceStoreActor(modelContainer: container)
+            let actor = BookSourceStoreActor.shared(for: container)
             let sources = await actor.fetchEnabledFullSources()
             await MainActor.run { searchProgress = (0, sources.count) }
 

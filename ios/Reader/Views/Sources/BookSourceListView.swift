@@ -3,13 +3,13 @@ import SwiftData
 import UniformTypeIdentifiers
 import UIKit
 
-/// 书源管理主页（全异步后台 @ModelActor 架构：大批量导入带实时进度条、零主线程阻塞、分页渲染 + 200ms 防抖检索）
+/// 书源管理主页（共享后台 @ModelActor 架构：大批量导入全程后台异步 + 阶段进度条 + 导入后即刻可滚动搜索 + 失效源自动沉底隔离）
 struct BookSourceListView: View {
     @Environment(\.modelContext) private var modelContext
 
     @State private var items: [BookSourceSummary] = []
     @State private var totalMatched: Int = 0
-    @State private var stats = BookSourceStats(totalCount: 0, enabledCount: 0, groups: ["全部", "已启用", "已禁用"])
+    @State private var stats = BookSourceStats(totalCount: 0, enabledCount: 0, invalidCount: 0, groups: ["全部", "已启用", "已禁用"])
     @State private var isLoadingList: Bool = false
 
     @State private var searchText: String = ""
@@ -25,11 +25,13 @@ struct BookSourceListView: View {
     @State private var batchGroupNameText: String = ""
     @State private var exportFileURL: URL? = nil
 
-    // 后台导入与校验进度状态
+    // 后台导入与校验进度状态（非阻塞 Banner，导入期间列表仍可自由滚动与检索）
     @State private var isImporting: Bool = false
+    @State private var importStageText: String = ""
     @State private var importProgress: (done: Int, total: Int) = (0, 0)
     @State private var isCheckingSources: Bool = false
-    @State private var checkProgressText: String = ""
+    @State private var checkProgress: (done: Int, total: Int, invalid: Int) = (0, 0, 0)
+    @State private var healthCheckTask: Task<Void, Never>? = nil
     @State private var alertMessage: String? = nil
 
     private let pageSize = 80
@@ -44,15 +46,7 @@ struct BookSourceListView: View {
                 if isImporting {
                     importProgressBanner
                 } else if isCheckingSources {
-                    HStack(spacing: 8) {
-                        ProgressView().scaleEffect(0.85)
-                        Text(checkProgressText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    healthCheckProgressBanner
                 }
 
                 if items.isEmpty && !isLoadingList && !isImporting {
@@ -96,6 +90,9 @@ struct BookSourceListView: View {
         .task {
             await reloadFirstPage()
         }
+        .onDisappear {
+            healthCheckTask?.cancel()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
@@ -113,9 +110,9 @@ struct BookSourceListView: View {
                     }
                     Divider()
                     Button {
-                        Task { await checkCurrentSourcesHealth() }
+                        startConcurrentHealthCheck()
                     } label: {
-                        Label("校验当前列表书源有效性", systemImage: "checkmark.shield")
+                        Label("并发校验当前列表有效性", systemImage: "checkmark.shield")
                     }
                     .disabled(isCheckingSources || items.isEmpty)
                     Button {
@@ -146,6 +143,13 @@ struct BookSourceListView: View {
                         Label("导出 bookSource.json 文件", systemImage: "square.and.arrow.up")
                     }
                     Divider()
+                    if stats.invalidCount > 0 {
+                        Button(role: .destructive) {
+                            Task { await deleteInvalidSources() }
+                        } label: {
+                            Label("一键清理失效书源 (\(stats.invalidCount))", systemImage: "exclamationmark.triangle")
+                        }
+                    }
                     Button(role: .destructive) {
                         Task { await deleteDisabledSources() }
                     } label: {
@@ -169,7 +173,7 @@ struct BookSourceListView: View {
                 Task { await importFromURL(url) }
             }
         } message: {
-            Text("支持单个书源或数千条书源合集链接，后台异步分批导入不卡顿")
+            Text("支持单个书源或数千条书源合集链接，全程后台异步分批导入，自动隔离失效源")
         }
         .alert("批量设置书源分组", isPresented: $showBatchRenameGroup) {
             TextField("输入新分组名称（留空清除分组）", text: $batchGroupNameText)
@@ -234,10 +238,11 @@ struct BookSourceListView: View {
             HStack {
                 ProgressView().scaleEffect(0.8)
                 if importProgress.total > 0 {
-                    Text("后台导入书源中：\(importProgress.done) / \(importProgress.total)")
+                    let pct = Int(Double(importProgress.done) / Double(max(importProgress.total, 1)) * 100)
+                    Text("后台导入书源：\(importProgress.done) / \(importProgress.total)（\(pct)%）")
                         .font(.caption.weight(.semibold).monospacedDigit())
                 } else {
-                    Text("正在下载并解析书源数据…")
+                    Text(importStageText.isEmpty ? "正在后台读取并解析书源…" : importStageText)
                         .font(.caption.weight(.semibold))
                 }
                 Spacer()
@@ -254,14 +259,47 @@ struct BookSourceListView: View {
         .padding(.vertical, 6)
     }
 
+    private var healthCheckProgressBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().scaleEffect(0.8)
+                Text("后台并发校验：\(checkProgress.done)/\(checkProgress.total)（已发现失效 \(checkProgress.invalid)）")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                Spacer()
+                Button("停止") {
+                    healthCheckTask?.cancel()
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.red)
+            }
+            if checkProgress.total > 0 {
+                ProgressView(value: Double(checkProgress.done), total: Double(max(checkProgress.total, 1)))
+                    .tint(Color.accentColor)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .contentSurfaceCard(cornerRadius: 16, padding: 0)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
+
     private func sourceRow(_ item: BookSourceSummary) -> some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(item.bookSourceName)
                         .font(.headline)
+                        .foregroundStyle(item.isMarkedInvalid || !item.enabled ? .secondary : .primary)
                         .lineLimit(1)
-                    if !item.bookSourceGroup.isEmpty {
+                    if item.isMarkedInvalid {
+                        Text("失效")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else if !item.bookSourceGroup.isEmpty {
                         Text(item.bookSourceGroup)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 7)
@@ -314,7 +352,8 @@ struct BookSourceListView: View {
                             selectedGroup = g
                         }
                     } label: {
-                        Text(g)
+                        let title = g == "失效" ? "失效 (\(stats.invalidCount))" : g
+                        Text(title)
                             .font(.caption.weight(isSel ? .semibold : .medium))
                             .foregroundStyle(isSel ? .white : .primary)
                             .padding(.horizontal, 12)
@@ -340,7 +379,7 @@ struct BookSourceListView: View {
 
             Text(stats.totalCount == 0 ? "尚未导入书源" : "没有匹配的书源")
                 .font(.title2.weight(.bold))
-            Text("完全兼容安卓开源阅读 (Legado 3.0) 书源格式，支持大批量后台异步导入，千条书源依然流畅滚动。")
+            Text("完全兼容安卓开源阅读 (Legado 3.0) 书源格式，支持数千条书源全程后台异步导入，自动隔离失效源不拖慢列表。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -372,16 +411,16 @@ struct BookSourceListView: View {
         }
     }
 
-    // MARK: - 后台异步查询与增量操作
+    // MARK: - 共享后台 Actor 与增量操作
 
-    private func makeActor() -> BookSourceStoreActor {
-        BookSourceStoreActor(modelContainer: modelContext.container)
+    private func sharedActor() -> BookSourceStoreActor {
+        BookSourceStoreActor.shared(for: modelContext.container)
     }
 
     private func scheduleDebouncedReload() {
         searchDebounceTask?.cancel()
         searchDebounceTask = Task {
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            try? await Task.sleep(nanoseconds: 160_000_000)
             guard !Task.isCancelled else { return }
             await reloadFirstPage()
         }
@@ -389,7 +428,7 @@ struct BookSourceListView: View {
 
     private func reloadFirstPage() async {
         isLoadingList = true
-        let actor = makeActor()
+        let actor = sharedActor()
         let group = selectedGroup
         let q = searchText
         let res = await actor.fetchPage(group: group, query: q, offset: 0, limit: pageSize)
@@ -404,7 +443,7 @@ struct BookSourceListView: View {
     private func loadMore() async {
         guard !isLoadingList, items.count < totalMatched else { return }
         isLoadingList = true
-        let actor = makeActor()
+        let actor = sharedActor()
         let res = await actor.fetchPage(group: selectedGroup, query: searchText, offset: items.count, limit: pageSize)
         await MainActor.run {
             let existingIds = Set(self.items.map(\.id))
@@ -417,10 +456,13 @@ struct BookSourceListView: View {
 
     private func toggleSingle(url: String, enabled: Bool) {
         if let idx = items.firstIndex(where: { $0.bookSourceUrl == url }) {
+            let prev = items[idx].enabled
             items[idx].enabled = enabled
-            stats.enabledCount += enabled ? 1 : -1
+            if prev != enabled {
+                stats.enabledCount = max(0, stats.enabledCount + (enabled ? 1 : -1))
+            }
         }
-        let actor = makeActor()
+        let actor = sharedActor()
         Task.detached {
             await actor.setEnabled(url: url, enabled: enabled)
         }
@@ -428,53 +470,81 @@ struct BookSourceListView: View {
 
     private func deleteSingle(url: String) {
         if let idx = items.firstIndex(where: { $0.bookSourceUrl == url }) {
-            let wasEnabled = items[idx].enabled
-            items.remove(at: idx)
+            let removed = items.remove(at: idx)
             totalMatched = max(0, totalMatched - 1)
             stats.totalCount = max(0, stats.totalCount - 1)
-            if wasEnabled { stats.enabledCount = max(0, stats.enabledCount - 1) }
+            if removed.enabled && !removed.isMarkedInvalid {
+                stats.enabledCount = max(0, stats.enabledCount - 1)
+            }
+            if removed.isMarkedInvalid {
+                stats.invalidCount = max(0, stats.invalidCount - 1)
+            }
         }
-        let actor = makeActor()
+        let actor = sharedActor()
         Task.detached {
             await actor.deleteSource(url: url)
         }
     }
 
-    // MARK: - 后台异步批量导入
+    // MARK: - 全程后台异步批量导入（文件读取 / 剪贴板编码 / JSON 解析 / 分批入库均不占主线程）
 
     private func importFromURL(_ urlStr: String) async {
         guard !urlStr.isEmpty else { return }
         isImporting = true
+        importStageText = "正在下载书源订阅数据…"
         importProgress = (0, 0)
-        defer { isImporting = false }
+        defer {
+            isImporting = false
+            importStageText = ""
+        }
         do {
             let data = try await NetworkClient.shared.fetchData(urlString: urlStr)
-            let count = try await runBackgroundImport(data: data)
+            importStageText = "正在后台解析书源 JSON…"
+            let report = try await runBackgroundImport(data: data)
             await reloadFirstPage()
-            alertMessage = "成功导入 \(count) 个书源"
+            alertMessage = formatImportReport(report, sourceLabel: "网络订阅")
         } catch {
             alertMessage = "网络导入失败：\(error.localizedDescription)"
         }
     }
 
     private func importFromClipboard() {
-        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+        guard let rawText = UIPasteboard.general.string, !rawText.isEmpty else {
             alertMessage = "剪贴板为空"
             return
         }
-        if text.hasPrefix("http://") || text.hasPrefix("https://") {
-            Task { await importFromURL(text) }
-            return
-        }
-        guard let data = text.data(using: .utf8) else { return }
+        // 大文本（如 10MB 书源合集）的 trim 与 UTF-8 编码放后台线程执行，零主线程卡顿
+        isImporting = true
+        importStageText = "正在后台读取剪贴板数据…"
+        importProgress = (0, 0)
         Task {
-            isImporting = true
-            importProgress = (0, 0)
-            defer { isImporting = false }
+            defer {
+                isImporting = false
+                importStageText = ""
+            }
+            let prepared: (url: String?, data: Data?) = await Task.detached(priority: .userInitiated) {
+                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return (nil, nil) }
+                if trimmed.count < 2048 && (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")) {
+                    return (trimmed, nil)
+                }
+                return (nil, trimmed.data(using: .utf8))
+            }.value
+
+            if let urlStr = prepared.url {
+                isImporting = false
+                await importFromURL(urlStr)
+                return
+            }
+            guard let data = prepared.data else {
+                alertMessage = "剪贴板内容为空或编码无效"
+                return
+            }
             do {
-                let count = try await runBackgroundImport(data: data)
+                importStageText = "正在后台解析书源 JSON…"
+                let report = try await runBackgroundImport(data: data)
                 await reloadFirstPage()
-                alertMessage = "成功从剪贴板导入 \(count) 个书源"
+                alertMessage = formatImportReport(report, sourceLabel: "剪贴板")
             } catch {
                 alertMessage = "解析失败：\(error.localizedDescription)"
             }
@@ -483,60 +553,100 @@ struct BookSourceListView: View {
 
     private func importFromFiles(_ urls: [URL]) async {
         isImporting = true
+        importStageText = "正在后台读取本地书源文件…"
         importProgress = (0, 0)
-        defer { isImporting = false }
+        defer {
+            isImporting = false
+            importStageText = ""
+        }
         var totalImported = 0
+        var totalIsolated = 0
+        var totalSkipped = 0
         var lastError: String?
+
         for url in urls {
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             do {
-                let data = try Data(contentsOf: url)
-                totalImported += try await runBackgroundImport(data: data)
+                // 在后台线程执行磁盘 I/O，避免数 MB 文件阻塞主线程
+                let data: Data = try await Task.detached(priority: .userInitiated) {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    return try Data(contentsOf: url)
+                }.value
+                importStageText = "正在后台解析 \(url.lastPathComponent)…"
+                let report = try await runBackgroundImport(data: data)
+                totalImported += report.importedCount
+                totalIsolated += report.autoIsolatedCount
+                totalSkipped += report.skippedMalformedCount
             } catch {
                 lastError = error.localizedDescription
             }
         }
         await reloadFirstPage()
         if totalImported > 0 {
-            alertMessage = "成功导入 \(totalImported) 个书源"
+            let summary = BookSourceImportReport(
+                importedCount: totalImported,
+                autoIsolatedCount: totalIsolated,
+                skippedMalformedCount: totalSkipped
+            )
+            alertMessage = formatImportReport(summary, sourceLabel: "本地文件")
         } else if let lastError {
             alertMessage = "导入失败：\(lastError)"
+        } else {
+            alertMessage = "未发现有效书源条目"
         }
     }
 
-    private func runBackgroundImport(data: Data) async throws -> Int {
-        let actor = makeActor()
-        return try await actor.importSources(from: data) { done, total in
+    private func runBackgroundImport(data: Data) async throws -> BookSourceImportReport {
+        let actor = sharedActor()
+        return try await actor.importSourcesDetailed(from: data) { done, total in
             Task { @MainActor in
                 self.importProgress = (done, total)
             }
         }
     }
 
+    private func formatImportReport(_ report: BookSourceImportReport, sourceLabel: String) -> String {
+        var parts = ["已从\(sourceLabel)后台导入 \(report.importedCount) 个书源"]
+        if report.autoIsolatedCount > 0 {
+            parts.append("其中 \(report.autoIsolatedCount) 个失效/无规则源已自动禁用并沉底隔离")
+        }
+        if report.skippedMalformedCount > 0 {
+            parts.append("跳过 \(report.skippedMalformedCount) 个无效网址条目")
+        }
+        return parts.joined(separator: "，")
+    }
+
     private func batchToggleEnabled(_ enabled: Bool) async {
-        let actor = makeActor()
+        let actor = sharedActor()
         let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
         await actor.batchUpdate(urls: full.items.map(\.bookSourceUrl), enabled: enabled)
         await reloadFirstPage()
     }
 
     private func batchAssignGroup(_ groupName: String) async {
-        let actor = makeActor()
+        let actor = sharedActor()
         let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
         await actor.batchUpdate(urls: full.items.map(\.bookSourceUrl), groupName: groupName)
         await reloadFirstPage()
     }
 
     private func deleteDisabledSources() async {
-        let actor = makeActor()
+        let actor = sharedActor()
         let removed = await actor.deleteDisabledSources()
         await reloadFirstPage()
         alertMessage = "已清理 \(removed) 个禁用书源"
     }
 
+    private func deleteInvalidSources() async {
+        let actor = sharedActor()
+        let removed = await actor.deleteInvalidSources()
+        if selectedGroup == "失效" { selectedGroup = "全部" }
+        await reloadFirstPage()
+        alertMessage = "已清理 \(removed) 个失效书源"
+    }
+
     private func exportToClipboard() async {
-        let actor = makeActor()
+        let actor = sharedActor()
         let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
         if let data = await actor.exportJSONData(urls: full.items.map(\.bookSourceUrl)),
            let str = String(data: data, encoding: .utf8) {
@@ -546,7 +656,7 @@ struct BookSourceListView: View {
     }
 
     private func prepareExportFile() async {
-        let actor = makeActor()
+        let actor = sharedActor()
         let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
         guard let data = await actor.exportJSONData(urls: full.items.map(\.bookSourceUrl)) else { return }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("bookSource.json")
@@ -554,41 +664,90 @@ struct BookSourceListView: View {
         exportFileURL = tmp
     }
 
-    private func checkCurrentSourcesHealth() async {
+    /// 并发有界书源健康校验（最多 8 并发、单源 6 秒快速超时、支持随时停止，最后单事务写回不卡列表）
+    private func startConcurrentHealthCheck() {
         let targets = items
         guard !targets.isEmpty else { return }
+        healthCheckTask?.cancel()
         isCheckingSources = true
-        defer {
-            isCheckingSources = false
-            checkProgressText = ""
-        }
+        checkProgress = (0, targets.count, 0)
 
-        let actor = makeActor()
-        var validCount = 0
-        var invalidCount = 0
+        let actor = sharedActor()
+        healthCheckTask = Task {
+            var validUrls: [String] = []
+            var invalidUrls: [String] = []
+            let maxConcurrent = 8
+            var nextIdx = 0
+            var completed = 0
 
-        for (idx, summary) in targets.enumerated() {
-            checkProgressText = "正在校验 (\(idx + 1)/\(targets.count)) \(summary.bookSourceName)"
-            guard let src = await actor.fetchFullSource(url: summary.bookSourceUrl) else { continue }
-            let testKey = src.ruleSearch?.checkKeyWord?.isEmpty == false ? src.ruleSearch!.checkKeyWord! : "我的"
-            do {
-                let res = try await WebBookService.shared.searchSingleSource(keyword: testKey, source: src, page: 1)
-                if res.isEmpty {
-                    let newGroup = summary.bookSourceGroup.contains("失效") ? summary.bookSourceGroup : (summary.bookSourceGroup.isEmpty ? "失效" : "\(summary.bookSourceGroup),失效")
-                    await actor.batchUpdate(urls: [summary.bookSourceUrl], enabled: false, groupName: newGroup)
-                    invalidCount += 1
-                } else {
-                    await actor.setEnabled(url: summary.bookSourceUrl, enabled: true)
-                    validCount += 1
+            await withTaskGroup(of: (String, Bool).self) { group in
+                let initial = min(maxConcurrent, targets.count)
+                for _ in 0..<initial {
+                    let target = targets[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let ok = await Self.probeSourceHealth(url: target.bookSourceUrl, actor: actor)
+                        return (target.bookSourceUrl, ok)
+                    }
                 }
-            } catch {
-                let newGroup = summary.bookSourceGroup.contains("失效") ? summary.bookSourceGroup : (summary.bookSourceGroup.isEmpty ? "失效" : "\(summary.bookSourceGroup),失效")
-                await actor.batchUpdate(urls: [summary.bookSourceUrl], enabled: false, groupName: newGroup)
-                invalidCount += 1
+
+                while let (url, isValid) = await group.next() {
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    completed += 1
+                    if isValid {
+                        validUrls.append(url)
+                    } else {
+                        invalidUrls.append(url)
+                    }
+                    let doneSnap = completed
+                    let invalidSnap = invalidUrls.count
+                    await MainActor.run {
+                        self.checkProgress = (doneSnap, targets.count, invalidSnap)
+                    }
+
+                    if nextIdx < targets.count && !Task.isCancelled {
+                        let target = targets[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            let ok = await Self.probeSourceHealth(url: target.bookSourceUrl, actor: actor)
+                            return (target.bookSourceUrl, ok)
+                        }
+                    }
+                }
+            }
+
+            await actor.batchApplyHealthResults(validUrls: validUrls, invalidUrls: invalidUrls)
+            await reloadFirstPage()
+            await MainActor.run {
+                self.isCheckingSources = false
+                self.alertMessage = "校验完成（共 \(completed) 个）：有效 \(validUrls.count) 个，已自动禁用并沉底隔离失效源 \(invalidUrls.count) 个"
             }
         }
-        await reloadFirstPage()
-        alertMessage = "校验完成（当前页 \(targets.count) 个）：有效 \(validCount) 个，已禁用失效源 \(invalidCount) 个"
+    }
+
+    private nonisolated static func probeSourceHealth(url: String, actor: BookSourceStoreActor) async -> Bool {
+        guard !Task.isCancelled, let src = await actor.fetchFullSource(url: url) else { return false }
+        let testKey = (src.ruleSearch?.checkKeyWord?.isEmpty == false) ? src.ruleSearch!.checkKeyWord! : "我的"
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                do {
+                    let res = try await WebBookService.shared.searchSingleSource(keyword: testKey, source: src, page: 1)
+                    return !res.isEmpty
+                } catch {
+                    return false
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
     }
 }
 

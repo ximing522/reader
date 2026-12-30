@@ -50,7 +50,7 @@ struct BookSourceEditorView: View {
         }
         .task {
             if let url = sourceUrl {
-                let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+                let actor = BookSourceStoreActor.shared(for: modelContext.container)
                 if let loaded = await actor.fetchFullSource(url: url) {
                     source = loaded
                     if let key = loaded.ruleSearch?.checkKeyWord, !key.isEmpty {
@@ -247,7 +247,7 @@ struct BookSourceEditorView: View {
             return
         }
 
-        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let actor = BookSourceStoreActor.shared(for: modelContext.container)
         await actor.upsertFullSource(source)
         onSaved?()
         dismiss()

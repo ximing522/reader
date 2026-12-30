@@ -87,8 +87,9 @@ struct BookshelfView: View {
                 if allBooks.isEmpty {
                     emptyStateView
                 } else {
+                    let books = filteredBooks
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
+                        LazyVStack(alignment: .leading, spacing: 20) {
                             if let spotlight = currentReadingBook {
                                 readingNowSpotlightCard(spotlight)
                                     .padding(.horizontal, 16)
@@ -96,21 +97,21 @@ struct BookshelfView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 10) {
-                                HIGSectionHeader(title: "书库", trailing: "\(filteredBooks.count) 本")
+                                HIGSectionHeader(title: "书库", trailing: "\(books.count) 本")
                                     .padding(.horizontal, 16)
 
                                 groupFilterBar
 
-                                if filteredBooks.isEmpty {
+                                if books.isEmpty {
                                     Text("当前分组或搜索条件下暂无书籍")
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                         .frame(maxWidth: .infinity, alignment: .center)
                                         .padding(.vertical, 40)
                                 } else if settings.bookshelfLayout == .grid {
-                                    gridContent
+                                    gridContent(books)
                                 } else {
-                                    listContent
+                                    listContent(books)
                                 }
                             }
                         }
@@ -118,6 +119,10 @@ struct BookshelfView: View {
                     }
                     .refreshable {
                         await refreshBookshelfUpdates()
+                    }
+                    .onAppear {
+                        let covers = books.prefix(24).compactMap(\.displayCover)
+                        ImageCacheService.shared.prefetch(sources: covers, maxPixelSize: 320)
                     }
                 }
             }
@@ -439,12 +444,12 @@ struct BookshelfView: View {
         .liquidGlassSurface(variant: .regular, cornerRadius: 24, padding: 8)
     }
 
-    // MARK: - Apple Books 书库网格视图
+    // MARK: - Apple Books 书库网格视图（纯内容层零玻璃采样，120fps 懒加载网格）
 
-    private var gridContent: some View {
+    private func gridContent(_ books: [Book]) -> some View {
         let columns = [GridItem(.adaptive(minimum: 100, maximum: 128), spacing: 16)]
         return LazyVGrid(columns: columns, spacing: 22) {
-            ForEach(filteredBooks) { book in
+            ForEach(books) { book in
                 let isSelected = selectedBookUrls.contains(book.bookUrl)
                 Button {
                     if isBatchManaging {
@@ -458,21 +463,21 @@ struct BookshelfView: View {
                             BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 8)
                                 .aspectRatio(0.68, contentMode: .fit)
 
-                            // 仅封面照片浮标使用 Clear 变体 + 35% 深色保护遮罩
+                            // 内容卡片角标使用轻量化深色胶囊而非实时玻璃模糊，既符合 HIG 内容层不用玻璃规范，又消除网格滚动 GPU 离屏采样
                             HStack(spacing: 4) {
                                 if isBatchManaging {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                         .font(.system(size: 16, weight: .bold))
                                         .foregroundStyle(isSelected ? Color.accentColor : .white)
                                         .padding(4)
-                                        .liquidGlassCapsule(variant: .clearOverMedia)
+                                        .background(Color.black.opacity(0.55), in: Circle())
                                 } else {
                                     if book.isPinned {
                                         Image(systemName: "pin.fill")
                                             .font(.system(size: 9, weight: .bold))
                                             .foregroundStyle(.white)
                                             .padding(5)
-                                            .liquidGlassCapsule(variant: .clearOverMedia)
+                                            .background(Color.black.opacity(0.58), in: Circle())
                                     }
                                     if book.unreadChapterCount > 0 {
                                         Text("\(min(book.unreadChapterCount, 999))")
@@ -480,7 +485,7 @@ struct BookshelfView: View {
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 7)
                                             .padding(.vertical, 3)
-                                            .liquidGlassCapsule(variant: .clearOverMedia)
+                                            .background(Color.black.opacity(0.62), in: Capsule())
                                     }
                                 }
                             }
@@ -511,9 +516,9 @@ struct BookshelfView: View {
 
     // MARK: - Apple Books 书库列表视图
 
-    private var listContent: some View {
+    private func listContent(_ books: [Book]) -> some View {
         LazyVStack(spacing: 10) {
-            ForEach(filteredBooks) { book in
+            ForEach(books) { book in
                 let isSelected = selectedBookUrls.contains(book.bookUrl)
                 Button {
                     if isBatchManaging {
@@ -667,7 +672,7 @@ struct BookshelfView: View {
             refreshProgress = ""
         }
 
-        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let actor = BookSourceStoreActor.shared(for: modelContext.container)
         var done = 0
         for book in onlineBooks {
             done += 1
@@ -697,7 +702,7 @@ struct BookshelfView: View {
 
     private func addBookByURL(_ urlString: String) async {
         guard !urlString.isEmpty else { return }
-        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let actor = BookSourceStoreActor.shared(for: modelContext.container)
         let sources = await actor.fetchEnabledFullSources()
         let matched = sources.first { src in
             if let pat = src.bookUrlPattern, !pat.isEmpty,

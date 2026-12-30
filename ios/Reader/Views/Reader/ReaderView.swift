@@ -6,6 +6,7 @@ import UIKit
 struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.colorScheme) private var systemColorScheme
     @Query(sort: \ReplaceRuleRecord.sortOrder) private var replaceRules: [ReplaceRuleRecord]
 
     let book: Book
@@ -52,8 +53,16 @@ struct ReaderView: View {
         return String(format: "%.1f%%", pct)
     }
 
+    private var activeResolvedTheme: ReaderTheme {
+        settings.resolvedTheme(for: systemColorScheme)
+    }
+
+    private var effectiveLayoutSignature: String {
+        "\(settings.layoutSignature)|\(activeResolvedTheme.backgroundHex)|\(activeResolvedTheme.textHex)"
+    }
+
     var body: some View {
-        let theme = settings.activeTheme
+        let theme = activeResolvedTheme
         ZStack {
             theme.backgroundColor.ignoresSafeArea()
 
@@ -156,7 +165,7 @@ struct ReaderView: View {
             }
         }
         .statusBarHidden(settings.hideStatusBar && !showHUD)
-        .preferredColorScheme(theme.isDark ? .dark : .light)
+        .preferredColorScheme(settings.followSystemAppearance ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
             if !settings.followSystemBrightness {
@@ -171,7 +180,7 @@ struct ReaderView: View {
             saveReadingProgress()
         }
         .task { await initializeReader() }
-        .onChange(of: settings.layoutSignature) { _, _ in
+        .onChange(of: effectiveLayoutSignature) { _, _ in
             prefetchedChapterCache.removeAll()
             scheduleRepaginate(debounceMs: 35)
         }
@@ -233,18 +242,20 @@ struct ReaderView: View {
 
     @ViewBuilder
     private func readerCanvas(theme: ReaderTheme, size: CGSize) -> some View {
+        let chrome = ReaderPageChromeConfig(from: settings)
         switch settings.pageTurnMode {
         case .scroll:
-            let paragraphs = ContentPurifier.formatParagraphs(currentPurifiedContent, indent: settings.indentParagraph)
+            let paragraphs = ContentPurifier.formatParagraphs(currentPurifiedContent, indentCount: settings.paragraphIndentCount)
                 .components(separatedBy: "\n")
             ScrollView {
                 LazyVStack(alignment: settings.titleAlignment == 1 ? .center : .leading, spacing: CGFloat(settings.paragraphSpacing)) {
                     if settings.titleAlignment != 2 {
                         Text(currentChapter?.title ?? "")
-                            .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + 5), weightLevel: 2))
+                            .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + settings.titleSizeDelta), weightLevel: 2))
                             .foregroundStyle(theme.textColor)
                             .frame(maxWidth: .infinity, alignment: settings.titleAlignment == 1 ? .center : .leading)
-                            .padding(.top, CGFloat(settings.verticalMargin + 8))
+                            .padding(.top, CGFloat(settings.marginTop + settings.titleTopSpacing))
+                            .padding(.bottom, CGFloat(max(0, settings.titleBottomSpacing - settings.paragraphSpacing)))
                     }
 
                     ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
@@ -275,7 +286,9 @@ struct ReaderView: View {
                     }
                     .padding(.vertical, 28)
                 }
-                .padding(.horizontal, CGFloat(settings.horizontalMargin))
+                .padding(.leading, CGFloat(settings.marginLeft))
+                .padding(.trailing, CGFloat(settings.marginRight))
+                .padding(.bottom, CGFloat(settings.marginBottom))
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -287,8 +300,23 @@ struct ReaderView: View {
                 pages: pages,
                 currentPageIndex: $currentPageIndex,
                 theme: theme,
-                horizontalMargin: CGFloat(settings.horizontalMargin),
-                verticalMargin: CGFloat(settings.verticalMargin),
+                chrome: chrome,
+                bookName: book.name,
+                chapterProgressText: chapterProgressText,
+                onTapCenter: {
+                    if isAutoPaging { stopAutoPaging() }
+                    withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                },
+                onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
+                onReachNextChapter: { goNextChapter() }
+            )
+
+        case .none:
+            InstantPageTurnView(
+                pages: pages,
+                currentPageIndex: $currentPageIndex,
+                theme: theme,
+                chrome: chrome,
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 onTapCenter: {
@@ -305,9 +333,8 @@ struct ReaderView: View {
                 currentPageIndex: $currentPageIndex,
                 transitionStyle: settings.pageTurnMode == .curl ? .pageCurl : .scroll,
                 theme: theme,
-                horizontalMargin: CGFloat(settings.horizontalMargin),
-                verticalMargin: CGFloat(settings.verticalMargin),
-                layoutSignature: settings.layoutSignature,
+                chrome: chrome,
+                layoutSignature: effectiveLayoutSignature,
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 onTapCenter: {
@@ -579,7 +606,7 @@ struct ReaderView: View {
     private func initializeReader() async {
         let container = modelContext.container
         if !book.isLocal {
-            let sourceActor = BookSourceStoreActor(modelContainer: container)
+            let sourceActor = BookSourceStoreActor.shared(for: container)
             bookSource = await sourceActor.fetchFullSource(url: book.origin)
         }
 
@@ -626,7 +653,7 @@ struct ReaderView: View {
         // 0ms 瞬切：命中预排版内存缓存（且排版配置未变化）
         if !forceReload,
            let cached = prefetchedChapterCache[index],
-           cached.signature == settings.layoutSignature {
+           cached.signature == effectiveLayoutSignature {
             currentRawContent = cached.raw
             currentPurifiedContent = cached.purified
             pages = cached.pages
@@ -709,7 +736,7 @@ struct ReaderView: View {
         let bookOrigin = book.origin
         let useReplace = book.useReplaceRule
         let convertMode = settings.chineseConvertMode
-        let config = ReaderTypographySnapshot(from: settings)
+        let config = ReaderTypographySnapshot(from: settings, resolvedTheme: activeResolvedTheme)
         let size = viewportSize
 
         return await Task.detached(priority: .userInitiated) {
@@ -771,7 +798,7 @@ struct ReaderView: View {
     private func prefetchNextChapter(after index: Int) {
         let nextIndex = index + 1
         guard chapters.indices.contains(nextIndex) else { return }
-        let sig = settings.layoutSignature
+        let sig = effectiveLayoutSignature
         if let existing = prefetchedChapterCache[nextIndex], existing.signature == sig { return }
 
         let nextChap = chapters[nextIndex]
@@ -788,7 +815,7 @@ struct ReaderView: View {
         let bookOrigin = book.origin
         let useReplace = book.useReplaceRule
         let convertMode = settings.chineseConvertMode
-        let config = ReaderTypographySnapshot(from: settings)
+        let config = ReaderTypographySnapshot(from: settings, resolvedTheme: activeResolvedTheme)
         let size = viewportSize
 
         Task.detached(priority: .utility) {

@@ -153,7 +153,7 @@ struct SettingsView: View {
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.large)
         .task {
-            let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+            let actor = BookSourceStoreActor.shared(for: modelContext.container)
             let res = await actor.fetchPage(group: "全部", query: "", offset: 0, limit: 1)
             enabledSourceCount = res.stats.enabledCount
             totalSourceCount = res.stats.totalCount

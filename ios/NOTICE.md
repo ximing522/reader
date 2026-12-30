@@ -2,27 +2,28 @@
 
 ## 1. Project License & Copyright Preservation
 
-This iOS native application (`ios/`) is developed within `ximing522/reader` and is distributed under the **GNU General Public License v3.0 (GPL-3.0)**, matching and preserving the root repository `LICENSE` file without alteration.
+This standalone native iOS application (`ios/`) is distributed under the **GNU General Public License v3.0 (GPL-3.0)**, matching and preserving the root repository `LICENSE` file without alteration.
 
-### Upstream Sources & Copyright Notices
+### Primary Reference & Upstream Copyright Notices
 
-1. **Legado (阅读 3.0)**
+1. **Legado（安卓开源阅读 3.0 原项目）** — Primary functional & rule-engine reference
    - Repository: https://github.com/gedoor/legado
    - License: GNU General Public License v3.0 (GPL-3.0)
-   - Role: Book source JSON schema, rule analyzer semantics (`AnalyzeRule`, `AnalyzeUrl`, `RuleAnalyzer`), default TXT chapter splitting concepts, replace-rule schema, and WebDAV backup ZIP structure compatibility.
+   - Scope of Reference: Complete feature alignment, Legado 3.0 book source JSON schema, rule analyzer semantics (`AnalyzeRule`, `AnalyzeUrl`, `RuleAnalyzer`), reader typography & personalization model (`ReadBookConfig`), default TXT chapter splitting rules, text replacement rules, RSS subscription concept, and WebDAV/local ZIP backup compatibility.
 
-2. **Reader (阅读3服务器版)**
+2. **Reader（仓库上游基线）**
    - Repository: https://github.com/hectorqin/reader
    - Copyright: `Reader Copyright (C) 2022 hectorqin`
    - License: GNU General Public License v3.0 (GPL-3.0)
-   - Role: Upstream parent repository of `ximing522/reader`.
+   - Role: Upstream parent repository hosting the `ios-native` branch in `ximing522/reader`.
 
 ### Summary of Modifications (2026)
 
-- Added a standalone native iOS 17+ Swift rewrite under `ios/` (Swift 5.9, SwiftUI, SwiftData, TextKit, JavaScriptCore, PDFKit, AVFoundation).
-- Implemented native Swift Legado rule engine (CSS/JSoup shorthand, XPath, JSONPath, Regex, JavaScriptCore bridge, URL templates, GBK/GB18030 charset decoding).
-- Implemented native local TXT/EPUB/PDF parsers, RSS/Atom reader, WebDAV & local ZIP backup/restore, TTS background speech with sleep timer, and Apple HIG Liquid Glass (iOS 26/27) interface.
-- Added `.github/workflows/build-ios.yml` for automated unsigned `.ipa` packaging on GitHub Actions.
+- Rewrote the entire client natively for iOS 17.0+ using **Swift, SwiftUI, SwiftData, TextKit, JavaScriptCore, PDFKit, and AVFoundation** (compiled via official Xcode toolchain; zero WebView wrapper or cross-platform runtime).
+- Implemented background `@ModelActor` batch book-source importer & paginated query engine so importing and browsing thousands of Legado book sources never blocks the main thread.
+- Implemented full Android Legado `ReadBookConfig` typography & personalization (font family, weight, size, line/letter/paragraph spacing, horizontal & vertical margins, paragraph indent, justification, chapter title alignment, custom colors, Apple Books paper themes, 4 page-turn modes, brightness, auto-paging, traditional/simplified conversion) with live preview and instant persistence.
+- Styled the app following **Apple Books** editorial aesthetics and official **Apple HIG (Materials / Liquid Glass & Adopting Liquid Glass)**: Liquid Glass strictly on functional layer (`.glassEffect(_:in:)` on iOS 26+ SDK), opaque neutral surfaces on content layer, `Clear` variant only over media with ~35% dark scrim, plus full Dark Mode, Dynamic Type, Reduce Transparency, and Increase Contrast support.
+- Added native local TXT/EPUB/PDF parsers, RSS 2.0/Atom reader, WebDAV + local ZIP backup/restore, and TTS background lock-screen speech with sleep timer.
 
 ---
 
@@ -37,4 +38,4 @@ The following third-party Swift packages are linked via Swift Package Manager an
 
 ## 3. Third-Party Content & Book Sources Disclaimer
 
-This application is a neutral reading and network-parsing tool. It does **not** bundle, host, or re-license any copyrighted novels, book sources, RSS feeds, or third-party web content. All third-party book sources, feeds, and local documents imported by users remain the property and copyright of their respective authors and providers.
+This application is a neutral local reader and network-rule parsing tool. It does **not** bundle, host, or re-license any copyrighted books, book sources, RSS feeds, or third-party web content. All third-party book sources, feeds, and local documents imported by users remain the property and copyright of their respective authors and providers.

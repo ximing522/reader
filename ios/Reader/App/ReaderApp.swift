@@ -77,23 +77,21 @@ struct ReaderApp: App {
         let context = modelContainer.mainContext
         if ext == "json" {
             let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let data = try Data(contentsOf: url)
-                let sources = try LegadoBookSource.decodeSources(from: data)
-                let existing = (try? context.fetch(FetchDescriptor<BookSourceRecord>())) ?? []
-                let map = Dictionary(uniqueKeysWithValues: existing.map { ($0.bookSourceUrl, $0) })
-                for s in sources {
-                    if let rec = map[s.bookSourceUrl] {
-                        rec.update(from: s)
-                    } else {
-                        context.insert(BookSourceRecord(from: s))
-                    }
+            let data = try? Data(contentsOf: url)
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            guard let data else {
+                importAlertMessage = "无法读取所选 JSON 文件"
+                return
+            }
+            let container = modelContainer
+            Task {
+                do {
+                    let actor = BookSourceStoreActor(modelContainer: container)
+                    let count = try await actor.importSources(from: data) { _, _ in }
+                    importAlertMessage = "成功在后台导入 \(count) 个书源"
+                } catch {
+                    importAlertMessage = "书源导入失败：\(error.localizedDescription)"
                 }
-                try context.save()
-                importAlertMessage = "成功导入 \(sources.count) 个书源"
-            } catch {
-                importAlertMessage = "书源导入失败：\(error.localizedDescription)"
             }
         } else if ext == "zip" {
             let accessed = url.startAccessingSecurityScopedResource()

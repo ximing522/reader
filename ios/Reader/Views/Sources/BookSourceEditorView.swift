@@ -1,14 +1,15 @@
 import SwiftUI
 import SwiftData
 
-/// 书源编辑器与全模式实时调试器（对齐安卓开源阅读：可视化规则、JSON 源码、调试搜索 / 发现 URL / 详情 URL）
+/// 书源编辑器与全模式实时调试器（通过 BookSourceStoreActor 按需异步加载/保存，零主线程阻塞）
 struct BookSourceEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
 
-    let existingRecord: BookSourceRecord?
+    let sourceUrl: String?
+    var onSaved: (() -> Void)? = nil
 
-    @State private var mode: Int = 0 // 0: 表单, 1: 原始 JSON, 2: 实时调试
+    @State private var mode: Int = 0
     @State private var source = LegadoBookSource()
     @State private var rawJSONText: String = ""
 
@@ -36,25 +37,25 @@ struct BookSourceEditorView: View {
             }
 
             switch mode {
-            case 0:
-                formEditorView
-            case 1:
-                rawJSONView
-            default:
-                debuggerView
+            case 0: formEditorView
+            case 1: rawJSONView
+            default: debuggerView
             }
         }
-        .navigationTitle(existingRecord == nil ? "新建书源" : source.bookSourceName)
+        .navigationTitle(sourceUrl == nil ? "新建书源" : (source.bookSourceName.isEmpty ? "编辑书源" : source.bookSourceName))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
-            ToolbarItem(placement: .confirmationAction) { Button("保存") { saveSource() } }
+            ToolbarItem(placement: .confirmationAction) { Button("保存") { Task { await saveSource() } } }
         }
-        .onAppear {
-            if let existing = existingRecord, let decoded = existing.toLegadoSource() {
-                source = decoded
-                if let key = decoded.ruleSearch?.checkKeyWord, !key.isEmpty {
-                    debugInput = key
+        .task {
+            if let url = sourceUrl {
+                let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+                if let loaded = await actor.fetchFullSource(url: url) {
+                    source = loaded
+                    if let key = loaded.ruleSearch?.checkKeyWord, !key.isEmpty {
+                        debugInput = key
+                    }
                 }
             }
             syncSourceToJSON()
@@ -136,11 +137,7 @@ struct BookSourceEditorView: View {
                     Button {
                         runDebug()
                     } label: {
-                        if isDebugging {
-                            ProgressView()
-                        } else {
-                            Text("开始调试")
-                        }
+                        if isDebugging { ProgressView() } else { Text("开始调试") }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(isDebugging || debugInput.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -235,7 +232,7 @@ struct BookSourceEditorView: View {
         source = decoded
     }
 
-    private func saveSource() {
+    private func saveSource() async {
         if mode == 1 {
             guard let data = rawJSONText.data(using: .utf8),
                   let decoded = try? JSONDecoder().decode(LegadoBookSource.self, from: data) else {
@@ -250,12 +247,9 @@ struct BookSourceEditorView: View {
             return
         }
 
-        if let existing = existingRecord {
-            existing.update(from: source)
-        } else {
-            modelContext.insert(BookSourceRecord(from: source))
-        }
-        try? modelContext.save()
+        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        await actor.upsertFullSource(source)
+        onSaved?()
         dismiss()
     }
 
@@ -276,9 +270,7 @@ struct BookSourceEditorView: View {
                 do {
                     let books = try await WebBookService.shared.exploreBooks(source: targetSource, exploreUrl: urlPart, page: 1)
                     log("✓ 发现解析成功，共 \(books.count) 本书")
-                    if let first = books.first {
-                        log("  首本: 《\(first.name)》 \(first.bookUrl)")
-                    }
+                    if let first = books.first { log("  首本: 《\(first.name)》 \(first.bookUrl)") }
                 } catch {
                     log("✗ 发现调试异常: \(error.localizedDescription)")
                 }

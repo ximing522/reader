@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// 全局应用与阅读器设置（UserDefaults 自动持久化）
+/// 全局应用与阅读排版个性化配置（完整对齐安卓开源阅读 ReadBookConfig，UserDefaults 实时持久化）
 @Observable
 final class AppSettings {
     static let shared = AppSettings()
@@ -20,18 +20,27 @@ final class AppSettings {
         didSet { defaults.set(autoRefreshBookshelf, forKey: "autoRefreshBookshelf") }
     }
 
-    // MARK: - 阅读器排版设置
+    // MARK: - 阅读器排版与个性化设置（对齐 Legado ReadBookConfig）
     var fontSize: Double {
         didSet { defaults.set(fontSize, forKey: "reader_fontSize") }
     }
+    var fontWeightLevel: Int { // 0: 常规, 1: 中等, 2: 加粗
+        didSet { defaults.set(fontWeightLevel, forKey: "reader_fontWeightLevel") }
+    }
     var lineSpacing: Double {
         didSet { defaults.set(lineSpacing, forKey: "reader_lineSpacing") }
+    }
+    var letterSpacing: Double { // 字距（kern）
+        didSet { defaults.set(letterSpacing, forKey: "reader_letterSpacing") }
     }
     var paragraphSpacing: Double {
         didSet { defaults.set(paragraphSpacing, forKey: "reader_paragraphSpacing") }
     }
     var horizontalMargin: Double {
         didSet { defaults.set(horizontalMargin, forKey: "reader_horizontalMargin") }
+    }
+    var verticalMargin: Double {
+        didSet { defaults.set(verticalMargin, forKey: "reader_verticalMargin") }
     }
     var fontFamily: ReaderFontFamily {
         didSet { defaults.set(fontFamily.rawValue, forKey: "reader_fontFamily") }
@@ -57,6 +66,15 @@ final class AppSettings {
     var indentParagraph: Bool {
         didSet { defaults.set(indentParagraph, forKey: "reader_indentParagraph") }
     }
+    var textJustified: Bool { // 两端对齐 vs 左对齐
+        didSet { defaults.set(textJustified, forKey: "reader_textJustified") }
+    }
+    var titleAlignment: Int { // 0: 左对齐, 1: 居中, 2: 隐藏正文内章节标题
+        didSet { defaults.set(titleAlignment, forKey: "reader_titleAlignment") }
+    }
+    var hideStatusBar: Bool {
+        didSet { defaults.set(hideStatusBar, forKey: "reader_hideStatusBar") }
+    }
     var chineseConvertMode: Int { // 0: 原文, 1: 转简体, 2: 转繁体
         didSet { defaults.set(chineseConvertMode, forKey: "reader_chineseConvertMode") }
     }
@@ -66,10 +84,10 @@ final class AppSettings {
     var customBrightness: Double {
         didSet { defaults.set(customBrightness, forKey: "reader_customBrightness") }
     }
-    var autoPageInterval: Double { // 自动翻页间隔（秒）
+    var autoPageInterval: Double {
         didSet { defaults.set(autoPageInterval, forKey: "reader_autoPageInterval") }
     }
-    var exactSearchOnly: Bool { // 精准搜索开关（对齐安卓阅读）
+    var exactSearchOnly: Bool {
         didSet { defaults.set(exactSearchOnly, forKey: "search_exactOnly") }
     }
 
@@ -107,20 +125,27 @@ final class AppSettings {
 
         let storedFontSize = defaults.double(forKey: "reader_fontSize")
         self.fontSize = storedFontSize > 0 ? storedFontSize : 19.0
-        let storedLineSpacing = defaults.double(forKey: "reader_lineSpacing")
-        self.lineSpacing = storedLineSpacing > 0 ? storedLineSpacing : 10.0
-        let storedParaSpacing = defaults.double(forKey: "reader_paragraphSpacing")
-        self.paragraphSpacing = storedParaSpacing > 0 ? storedParaSpacing : 12.0
+        self.fontWeightLevel = defaults.integer(forKey: "reader_fontWeightLevel")
+        let storedLineSpacing = defaults.object(forKey: "reader_lineSpacing") as? Double
+        self.lineSpacing = storedLineSpacing ?? 10.0
+        self.letterSpacing = defaults.double(forKey: "reader_letterSpacing")
+        let storedParaSpacing = defaults.object(forKey: "reader_paragraphSpacing") as? Double
+        self.paragraphSpacing = storedParaSpacing ?? 12.0
         let storedMargin = defaults.double(forKey: "reader_horizontalMargin")
-        self.horizontalMargin = storedMargin > 0 ? storedMargin : 20.0
+        self.horizontalMargin = storedMargin > 0 ? storedMargin : 22.0
+        let storedVMargin = defaults.double(forKey: "reader_verticalMargin")
+        self.verticalMargin = storedVMargin > 0 ? storedVMargin : 14.0
         self.fontFamily = ReaderFontFamily(rawValue: defaults.string(forKey: "reader_fontFamily") ?? ReaderFontFamily.system.rawValue) ?? .system
-        self.pageTurnMode = PageTurnMode(rawValue: defaults.string(forKey: "reader_pageTurnMode") ?? PageTurnMode.slide.rawValue) ?? .slide
-        self.themeId = defaults.string(forKey: "reader_themeId") ?? "parchment"
+        self.pageTurnMode = PageTurnMode(rawValue: defaults.string(forKey: "reader_pageTurnMode") ?? PageTurnMode.curl.rawValue) ?? .curl
+        self.themeId = defaults.string(forKey: "reader_themeId") ?? "paper"
         self.useCustomColors = defaults.bool(forKey: "reader_useCustomColors")
-        self.customBgHex = defaults.string(forKey: "reader_customBgHex") ?? "#F5EFE0"
-        self.customTextHex = defaults.string(forKey: "reader_customTextHex") ?? "#2C261F"
+        self.customBgHex = defaults.string(forKey: "reader_customBgHex") ?? "#F7F3E9"
+        self.customTextHex = defaults.string(forKey: "reader_customTextHex") ?? "#26231F"
         self.keepScreenAwake = defaults.object(forKey: "reader_keepScreenAwake") as? Bool ?? true
         self.indentParagraph = defaults.object(forKey: "reader_indentParagraph") as? Bool ?? true
+        self.textJustified = defaults.object(forKey: "reader_textJustified") as? Bool ?? true
+        self.titleAlignment = defaults.integer(forKey: "reader_titleAlignment")
+        self.hideStatusBar = defaults.object(forKey: "reader_hideStatusBar") as? Bool ?? true
         self.chineseConvertMode = defaults.integer(forKey: "reader_chineseConvertMode")
         self.followSystemBrightness = defaults.object(forKey: "reader_followSystemBrightness") as? Bool ?? true
         let storedBright = defaults.double(forKey: "reader_customBrightness")
@@ -141,31 +166,54 @@ final class AppSettings {
         self.searchHistory = defaults.stringArray(forKey: "search_history") ?? []
     }
 
+    /// 排版配置签名：任意排版参数变化即刻变更，供阅读器 `.onChange` 实时重排生效
+    var layoutSignature: String {
+        "\(fontFamily.rawValue)|\(fontWeightLevel)|\(Int(fontSize * 10))|\(Int(lineSpacing * 10))|\(Int(letterSpacing * 10))|\(Int(paragraphSpacing * 10))|\(Int(horizontalMargin))|\(Int(verticalMargin))|\(indentParagraph)|\(textJustified)|\(titleAlignment)|\(themeId)|\(useCustomColors)|\(customBgHex)|\(customTextHex)|\(chineseConvertMode)"
+    }
+
     var activeTheme: ReaderTheme {
         if useCustomColors {
             return ReaderTheme(
-                id: "custom",
+                id: "custom_\(customBgHex)_\(customTextHex)",
                 name: "自定义",
+                subtitle: "个性化配色",
                 backgroundHex: customBgHex,
                 textHex: customTextHex,
                 secondaryTextHex: customTextHex,
-                isDark: false
+                isDark: Self.isDarkHex(customBgHex)
             )
         }
         return ReaderTheme.byId(themeId)
     }
 
     var isNightTheme: Bool {
-        !useCustomColors && (themeId == "night" || themeId == "oled")
+        activeTheme.isDark
     }
 
     func toggleNightMode() {
         useCustomColors = false
         if isNightTheme {
-            themeId = "parchment"
+            themeId = "paper"
         } else {
             themeId = "night"
         }
+    }
+
+    func resetTypographyDefaults() {
+        fontFamily = .system
+        fontWeightLevel = 0
+        fontSize = 19.0
+        lineSpacing = 10.0
+        letterSpacing = 0.0
+        paragraphSpacing = 12.0
+        horizontalMargin = 22.0
+        verticalMargin = 14.0
+        indentParagraph = true
+        textJustified = true
+        titleAlignment = 0
+        useCustomColors = false
+        themeId = "paper"
+        chineseConvertMode = 0
     }
 
     func addSearchHistory(_ keyword: String) {
@@ -181,6 +229,18 @@ final class AppSettings {
 
     func clearSearchHistory() {
         searchHistory = []
+    }
+
+    private static func isDarkHex(_ hex: String) -> Bool {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&int)
+        guard cleaned.count == 6 else { return false }
+        let r = Double((int >> 16) & 0xFF) / 255.0
+        let g = Double((int >> 8) & 0xFF) / 255.0
+        let b = Double(int & 0xFF) / 255.0
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        return luminance < 0.45
     }
 }
 

@@ -1,16 +1,20 @@
 import SwiftUI
 import SwiftData
 
-/// 发现、多源并发搜书与 RSS 订阅界面（严格遵循 HIG：原生 searchable + 功能层分段胶囊 + 中性内容卡片）
+/// 发现、多源并发搜书与 RSS 订阅界面（全异步后台加载发现源，点击展开时按需解析 exploreUrl，千条书源零卡顿）
 struct DiscoverView: View {
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \BookSourceRecord.customOrder) private var sourceRecords: [BookSourceRecord]
     @Query(sort: \RssSourceRecord.lastUpdateTime, order: .reverse) private var rssSources: [RssSourceRecord]
 
     @State private var settings = AppSettings.shared
     @State private var activeMode: Int = 0 // 0: 搜书与发现, 1: RSS 订阅
     @State private var keyword: String = ""
     @State private var exploreFilter: String = ""
+
+    @State private var exploreSummaries: [BookSourceSummary] = []
+    @State private var expandedKindsCache: [String: (source: LegadoBookSource, kinds: [ExploreKind])] = [:]
+    @State private var expandedSourceUrls: Set<String> = []
+    @State private var exploreVisibleLimit: Int = 60
 
     @State private var isSearching: Bool = false
     @State private var searchProgress: (done: Int, total: Int) = (0, 0)
@@ -20,23 +24,10 @@ struct DiscoverView: View {
     @State private var selectedGroupForPicker: AggregatedSearchBook? = nil
     @State private var selectedSearchItem: SearchBookItem? = nil
     @State private var selectedExplore: (source: LegadoBookSource, kind: ExploreKind)? = nil
-    @State private var expandedSourceUrls: Set<String> = []
 
-    // RSS 新增弹窗
     @State private var showAddRssSheet: Bool = false
     @State private var newRssName: String = ""
     @State private var newRssUrl: String = ""
-
-    private var enabledSources: [LegadoBookSource] {
-        sourceRecords.filter(\.enabled).compactMap { $0.toLegadoSource() }
-    }
-
-    private var exploreSources: [LegadoBookSource] {
-        let base = sourceRecords.filter { $0.enabled && $0.enabledExplore && $0.hasExplore }.compactMap { $0.toLegadoSource() }
-        let q = exploreFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return base }
-        return base.filter { $0.bookSourceName.localizedCaseInsensitiveContains(q) || ($0.bookSourceGroup ?? "").localizedCaseInsensitiveContains(q) }
-    }
 
     var body: some View {
         ZStack {
@@ -64,6 +55,12 @@ struct DiscoverView: View {
         .onSubmit(of: .search) {
             if activeMode == 0 { startSearch() }
         }
+        .task {
+            await loadExploreSummaries()
+        }
+        .onChange(of: exploreFilter) { _, _ in
+            Task { await loadExploreSummaries() }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if activeMode == 0 {
@@ -85,9 +82,7 @@ struct DiscoverView: View {
                         }
                     }
                 } else {
-                    Button {
-                        showAddRssSheet = true
-                    } label: {
+                    Button { showAddRssSheet = true } label: {
                         Image(systemName: "plus")
                     }
                     .accessibilityLabel("添加 RSS 订阅源")
@@ -95,9 +90,7 @@ struct DiscoverView: View {
             }
         }
         .sheet(item: $selectedSearchItem) { item in
-            NavigationStack {
-                BookDetailView(book: item.toBook())
-            }
+            NavigationStack { BookDetailView(book: item.toBook()) }
         }
         .sheet(item: $selectedGroupForPicker) { group in
             SearchSourcePickerSheet(group: group) { chosen in
@@ -186,15 +179,16 @@ struct DiscoverView: View {
     }
 
     private var exploreDirectorySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HIGSectionHeader(title: "发现频道", trailing: "共 \(exploreSources.count) 个发现源")
+        let visibleSlice = Array(exploreSummaries.prefix(exploreVisibleLimit))
+        return VStack(alignment: .leading, spacing: 12) {
+            HIGSectionHeader(title: "发现频道", trailing: "共 \(exploreSummaries.count) 个发现源")
 
-            if exploreSources.count > 6 || !exploreFilter.isEmpty {
+            if exploreSummaries.count > 6 || !exploreFilter.isEmpty {
                 TextField("过滤发现书源名称…", text: $exploreFilter)
                     .textFieldStyle(.roundedBorder)
             }
 
-            if exploreSources.isEmpty {
+            if visibleSlice.isEmpty {
                 ContentUnavailableView(
                     "暂无可用发现源",
                     systemImage: "safari",
@@ -202,58 +196,68 @@ struct DiscoverView: View {
                 )
                 .contentSurfaceCard(cornerRadius: 20, padding: 16)
             } else {
-                ForEach(exploreSources) { src in
-                    let isExpanded = expandedSourceUrls.contains(src.bookSourceUrl)
-                    let kinds = src.parseExploreKinds()
-                    VStack(alignment: .leading, spacing: 10) {
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                if isExpanded {
-                                    expandedSourceUrls.remove(src.bookSourceUrl)
-                                } else {
-                                    expandedSourceUrls.insert(src.bookSourceUrl)
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                Text(src.bookSourceName)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Text("\(kinds.count) 项")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        if isExpanded {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 8)], spacing: 8) {
-                                ForEach(kinds) { kind in
-                                    Button {
-                                        if kind.url != nil {
-                                            selectedExplore = (src, kind)
-                                        }
-                                    } label: {
-                                        Text(kind.title)
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(kind.url == nil ? .secondary : .primary)
-                                            .lineLimit(1)
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 8)
-                                            .padding(.horizontal, 8)
-                                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                LazyVStack(spacing: 10) {
+                    ForEach(visibleSlice) { summary in
+                        let isExpanded = expandedSourceUrls.contains(summary.bookSourceUrl)
+                        let cached = expandedKindsCache[summary.bookSourceUrl]
+                        VStack(alignment: .leading, spacing: 10) {
+                            Button {
+                                toggleExploreExpand(summary: summary)
+                            } label: {
+                                HStack {
+                                    Text(summary.bookSourceName)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    if let cached {
+                                        Text("\(cached.kinds.count) 项")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(kind.url == nil)
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            if isExpanded {
+                                if let cached {
+                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 8)], spacing: 8) {
+                                        ForEach(cached.kinds) { kind in
+                                            Button {
+                                                if kind.url != nil {
+                                                    selectedExplore = (cached.source, kind)
+                                                }
+                                            } label: {
+                                                Text(kind.title)
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(kind.url == nil ? .secondary : .primary)
+                                                    .lineLimit(1)
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 8)
+                                                    .padding(.horizontal, 8)
+                                                    .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(kind.url == nil)
+                                        }
+                                    }
+                                } else {
+                                    ProgressView().scaleEffect(0.8)
                                 }
                             }
                         }
+                        .contentSurfaceCard(cornerRadius: 20, padding: 14)
                     }
-                    .contentSurfaceCard(cornerRadius: 20, padding: 14)
+
+                    if exploreSummaries.count > exploreVisibleLimit {
+                        Button("显示更多发现源（\(exploreVisibleLimit) / \(exploreSummaries.count)）") {
+                            exploreVisibleLimit += 60
+                        }
+                        .font(.footnote.weight(.medium))
+                        .padding(.vertical, 10)
+                    }
                 }
             }
         }
@@ -288,7 +292,7 @@ struct DiscoverView: View {
                                     coverUrl: group.primary.coverUrl,
                                     title: group.primary.name,
                                     author: group.primary.author,
-                                    cornerRadius: 10
+                                    cornerRadius: 8
                                 )
                                 .frame(width: 58, height: 82)
 
@@ -359,12 +363,8 @@ struct DiscoverView: View {
                             RssFeedListView(source: rss)
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(rss.sourceName)
-                                    .font(.headline)
-                                Text(rss.sourceUrl)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                Text(rss.sourceName).font(.headline)
+                                Text(rss.sourceUrl).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             .padding(.vertical, 2)
                         }
@@ -379,7 +379,38 @@ struct DiscoverView: View {
         }
     }
 
-    // MARK: - 搜索调度
+    // MARK: - 后台异步发现与搜索
+
+    private func loadExploreSummaries() async {
+        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let list = await actor.fetchExploreSourceSummaries(filter: exploreFilter)
+        await MainActor.run {
+            self.exploreSummaries = list
+        }
+    }
+
+    private func toggleExploreExpand(summary: BookSourceSummary) {
+        let url = summary.bookSourceUrl
+        if expandedSourceUrls.contains(url) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                expandedSourceUrls.remove(url)
+            }
+            return
+        }
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            expandedSourceUrls.insert(url)
+        }
+        if expandedKindsCache[url] == nil {
+            let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+            Task.detached {
+                guard let full = await actor.fetchFullSource(url: url) else { return }
+                let kinds = full.parseExploreKinds()
+                await MainActor.run {
+                    self.expandedKindsCache[url] = (full, kinds)
+                }
+            }
+        }
+    }
 
     private func startSearch() {
         let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -387,13 +418,17 @@ struct DiscoverView: View {
         cancelSearch()
         settings.addSearchHistory(q)
 
-        let sources = enabledSources
         let exact = settings.exactSearchOnly
+        let container = modelContext.container
         aggregatedResults = []
         isSearching = true
-        searchProgress = (0, sources.count)
+        searchProgress = (0, 0)
 
         searchTask = Task {
+            let actor = BookSourceStoreActor(modelContainer: container)
+            let sources = await actor.fetchEnabledFullSources()
+            await MainActor.run { searchProgress = (0, sources.count) }
+
             await WebBookService.shared.searchBooks(
                 keyword: q,
                 sources: sources,
@@ -459,27 +494,16 @@ struct SearchSourcePickerSheet: View {
     var body: some View {
         NavigationStack {
             List(group.sources) { item in
-                Button {
-                    onSelect(item)
-                } label: {
+                Button { onSelect(item) } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text(item.originName)
-                                .font(.headline)
-                                .foregroundStyle(.primary)
+                            Text(item.originName).font(.headline).foregroundStyle(.primary)
                             Spacer()
-                            Text("\(item.respondTimeMs)ms")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                            Text("\(item.respondTimeMs)ms").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                         }
-                        Text("\(item.name) · \(item.author)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("\(item.name) · \(item.author)").font(.caption).foregroundStyle(.secondary)
                         if let latest = item.latestChapterTitle, !latest.isEmpty {
-                            Text("最新：\(latest)")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
+                            Text("最新：\(latest)").font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                         }
                     }
                     .padding(.vertical, 2)
@@ -511,11 +535,9 @@ struct ExploreFeedView: View {
             ScrollView {
                 LazyVStack(spacing: 10) {
                     ForEach(items) { item in
-                        Button {
-                            selectedItem = item
-                        } label: {
+                        Button { selectedItem = item } label: {
                             HStack(spacing: 12) {
-                                BookCoverView(coverUrl: item.coverUrl, title: item.name, author: item.author, cornerRadius: 10)
+                                BookCoverView(coverUrl: item.coverUrl, title: item.name, author: item.author, cornerRadius: 8)
                                     .frame(width: 58, height: 80)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(item.name).font(.headline).foregroundStyle(.primary).lineLimit(1)
@@ -597,19 +619,12 @@ struct RssFeedListView: View {
                         RssArticleDetailView(article: art)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(art.title)
-                                .font(.headline)
-                                .lineLimit(2)
+                            Text(art.title).font(.headline).lineLimit(2)
                             if !art.summary.isEmpty {
-                                Text(art.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                Text(art.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             if !art.pubDate.isEmpty {
-                                Text(art.pubDate)
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
+                                Text(art.pubDate).font(.caption2).foregroundStyle(.tertiary)
                             }
                         }
                         .padding(.vertical, 4)
@@ -643,12 +658,9 @@ struct RssArticleDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text(article.title)
-                    .font(.title2.weight(.bold))
+                Text(article.title).font(.title2.weight(.bold))
                 if !article.pubDate.isEmpty {
-                    Text("\(article.sourceName) · \(article.pubDate)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("\(article.sourceName) · \(article.pubDate)").font(.caption).foregroundStyle(.secondary)
                 }
                 Divider()
                 Text(article.summary.isEmpty ? "该条目仅提供外链，请点击右上角在浏览器中打开全文。" : article.summary)
@@ -662,10 +674,8 @@ struct RssArticleDetailView: View {
         .toolbar {
             if let url = URL(string: article.link), !article.link.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Link(destination: url) {
-                        Image(systemName: "safari")
-                    }
-                    .accessibilityLabel("在 Safari 中打开原文")
+                    Link(destination: url) { Image(systemName: "safari") }
+                        .accessibilityLabel("在 Safari 中打开原文")
                 }
             }
         }

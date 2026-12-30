@@ -1,18 +1,16 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Apple Official HIG Materials / Liquid Glass 适配层
+// MARK: - Apple Books 书房质感 + Apple Official HIG Materials / Liquid Glass 适配层
 // 严格遵循 Apple Developer Documentation《Adopting Liquid Glass》与 HIG《Materials》：
 // 1. Liquid Glass 仅用于功能层（导航、工具栏、标签栏、悬浮按钮、分段控件、阅读器悬浮 HUD）。
-// 2. 内容层（列表、卡片正文、详情内容、设置项）不使用玻璃，采用系统语义化中性不透明表面。
-// 3. Regular 变体用于常规功能控件；Clear 变体仅浮于照片/封面上，且亮背景叠加约 35% 深色遮罩确保可读性。
-// 4. 在 iOS 26+ SDK 编译与运行时优先使用系统原生 `.glassEffect(_:in:)`，低版本回退到系统 Material，
-//    并完整响应深色模式、动态字体（Dynamic Type）、Reduce Transparency 与 Increase Contrast。
+// 2. 内容层（书架、书单、详情正文、阅读画布、设置表单）严格不用玻璃，采用 Apple Books 风格纯净中性系统底色。
+// 3. Regular 变体用于常规功能控件；Clear 变体仅浮于封面/媒体之上并叠加约 35% 深色保护遮罩。
+// 4. 在 iOS 26+ SDK 编译与运行时调用原生 `.glassEffect(_:in:)`，低版本回退官方 Material，
+//    并完整适配深色模式、Dynamic Type、Reduce Transparency 与 Increase Contrast。
 
 enum LiquidGlassVariant {
-    /// 常规功能层液态玻璃（导航、工具栏、悬浮控件、分段控件）
     case regular
-    /// 透明玻璃变体（仅用于叠加在照片/封面媒体上，自动在亮背景叠加 ~35% 深色遮罩）
     case clearOverMedia
 }
 
@@ -107,7 +105,7 @@ struct LiquidGlassSurfaceModifier: ViewModifier {
     }
 }
 
-/// 功能层 Liquid Glass 胶囊控件修饰符（用于分段筛选、悬浮按钮、媒体上角标）
+/// 功能层 Liquid Glass 胶囊控件修饰符
 struct LiquidGlassCapsuleModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -129,7 +127,7 @@ struct LiquidGlassCapsuleModifier: ViewModifier {
                         .fill(Color.accentColor)
                         .overlay {
                             shape.strokeBorder(
-                                isHighContrast ? Color.primary.opacity(0.75) : Color.white.opacity(0.28),
+                                isHighContrast ? Color.primary : Color.white.opacity(0.24),
                                 lineWidth: isHighContrast ? 1.5 : 0.8
                             )
                         }
@@ -187,7 +185,7 @@ struct LiquidGlassCapsuleModifier: ViewModifier {
     }
 }
 
-/// 内容层不透明中性卡片修饰符（遵循 HIG：内容层不使用玻璃，保证阅读与浏览清晰度）
+/// Apple Books 风格不透明中性内容卡片（浅色模式柔和纸感卡片 + 深色模式炭灰卡片，严禁使用玻璃）
 struct ContentSurfaceCardModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -201,28 +199,28 @@ struct ContentSurfaceCardModifier: ViewModifier {
             .background {
                 let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 shape
-                    .fill(Color(.secondarySystemGroupedBackground))
+                    .fill(colorScheme == .dark ? Color(.secondarySystemBackground) : Color(hex: "#F6F5F2"))
                     .overlay {
                         shape.strokeBorder(
                             contrast == .increased
                                 ? Color.primary.opacity(0.38)
                                 : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
-                            lineWidth: contrast == .increased ? 1.2 : 0.6
+                            lineWidth: contrast == .increased ? 1.2 : 0.5
                         )
                     }
             }
     }
 }
 
-/// 中性语义化页面底色（遵循 HIG 自动适配深浅色模式）
+/// Apple Books 风格纯净书房背景（浅色纯白纸感、深色沉静墨黑，无杂乱装饰）
 struct NeutralPageBackground: View {
     var body: some View {
-        Color(.systemGroupedBackground)
+        Color(.systemBackground)
             .ignoresSafeArea()
     }
 }
 
-/// 左对齐大号加粗分组标题（支持系统 Dynamic Type 缩放）
+/// Apple Books 风格左对齐大号加粗分组标题（支持系统 Dynamic Type）
 struct HIGSectionHeader: View {
     let title: String
     var trailing: String? = nil
@@ -230,66 +228,83 @@ struct HIGSectionHeader: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline) {
             Text(title)
-                .font(.title3.weight(.bold))
+                .font(.title2.weight(.bold))
                 .foregroundStyle(.primary)
             Spacer()
             if let trailing, !trailing.isEmpty {
                 Text(trailing)
-                    .font(.caption.weight(.medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundStyle(.secondary)
             }
         }
     }
 }
 
-/// 统一书籍封面组件（支持网络 URL、本地沙盒图片与中性装帧占位封面）
+/// Apple Books 质感立体书籍封面（带左侧真实书脊折痕高光与柔和落地阴影）
 struct BookCoverView: View {
     let coverUrl: String?
     let title: String
     let author: String
-    var cornerRadius: CGFloat = 14
+    var cornerRadius: CGFloat = 8
 
     var body: some View {
-        Group {
-            if let coverUrl, !coverUrl.isEmpty {
-                if coverUrl.hasPrefix("http://") || coverUrl.hasPrefix("https://"),
-                   let url = URL(string: coverUrl) {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image.resizable().scaledToFill()
-                        default:
-                            placeholderCover
+        ZStack(alignment: .leading) {
+            Group {
+                if let coverUrl, !coverUrl.isEmpty {
+                    if coverUrl.hasPrefix("http://") || coverUrl.hasPrefix("https://"),
+                       let url = URL(string: coverUrl) {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image.resizable().scaledToFill()
+                            default:
+                                placeholderCover
+                            }
                         }
+                    } else if FileManager.default.fileExists(atPath: coverUrl),
+                              let uiImage = UIImage(contentsOfFile: coverUrl) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        placeholderCover
                     }
-                } else if FileManager.default.fileExists(atPath: coverUrl),
-                          let uiImage = UIImage(contentsOfFile: coverUrl) {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFill()
                 } else {
                     placeholderCover
                 }
-            } else {
-                placeholderCover
             }
+
+            // Apple Books 经典左侧书脊立体微光与折痕
+            LinearGradient(
+                colors: [
+                    .black.opacity(0.18),
+                    .white.opacity(0.20),
+                    .black.opacity(0.08),
+                    .clear
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 9)
+            .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
         }
-        .shadow(color: .black.opacity(0.12), radius: 6, x: 0, y: 3)
+        .shadow(color: .black.opacity(0.16), radius: 8, x: 0, y: 4)
+        .shadow(color: .black.opacity(0.06), radius: 2, x: 0, y: 1)
     }
 
     private var placeholderCover: some View {
         let palettes: [(String, String)] = [
-            ("#4A5568", "#2D3748"),
-            ("#5C544B", "#3B352F"),
-            ("#4A6157", "#2F4239"),
-            ("#575266", "#393545"),
-            ("#6B5358", "#473539"),
-            ("#4B5F6B", "#2F3E47")
+            ("#3F4A59", "#252C36"),
+            ("#5B5248", "#3A342E"),
+            ("#42584D", "#283931"),
+            ("#524D61", "#34303F"),
+            ("#654D52", "#433135"),
+            ("#455763", "#2A3740")
         ]
         let idx = abs(title.hashValue) % palettes.count
         let pair = palettes[idx]
@@ -300,16 +315,9 @@ struct BookCoverView: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            HStack(spacing: 0) {
-                Rectangle()
-                    .fill(.white.opacity(0.14))
-                    .frame(width: 5)
-                    .padding(.leading, 8)
-                Spacer()
-            }
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
-                    .font(.caption.weight(.bold))
+                    .font(.system(.caption, design: .serif, weight: .bold))
                     .foregroundStyle(.white)
                     .lineLimit(3)
                     .multilineTextAlignment(.leading)
@@ -322,7 +330,7 @@ struct BookCoverView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .padding(.leading, 5)
+            .padding(.leading, 4)
         }
     }
 }

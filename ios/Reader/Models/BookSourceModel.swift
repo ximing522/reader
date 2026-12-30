@@ -323,6 +323,33 @@ final class BookSourceRecord {
     var hasExplore: Bool = false
     var rawJSON: String = "{}"
 
+    init(
+        bookSourceUrl: String,
+        bookSourceName: String,
+        bookSourceGroup: String,
+        bookSourceType: Int,
+        enabled: Bool,
+        enabledExplore: Bool,
+        customOrder: Int,
+        weight: Int,
+        respondTime: Int64,
+        hasExplore: Bool,
+        rawJSON: String
+    ) {
+        self.bookSourceUrl = bookSourceUrl
+        self.bookSourceName = bookSourceName
+        self.bookSourceGroup = bookSourceGroup
+        self.bookSourceType = bookSourceType
+        self.enabled = enabled
+        self.enabledExplore = enabledExplore
+        self.customOrder = customOrder
+        self.weight = weight
+        self.respondTime = respondTime
+        self.lastUpdateTime = Date()
+        self.hasExplore = hasExplore
+        self.rawJSON = rawJSON
+    }
+
     init(from source: LegadoBookSource) {
         self.bookSourceUrl = source.bookSourceUrl
         self.bookSourceName = source.bookSourceName

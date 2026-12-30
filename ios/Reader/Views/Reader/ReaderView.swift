@@ -2,12 +2,10 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// 原生沉浸式阅读器（仿真/覆盖/平滑/滚动 4 种翻页、TextKit 分页、全文搜索、自动翻页、换源、书签、替换净化直达、听书定时关闭）
-/// 视觉遵循 Apple HIG：正文画布纯色无玻璃，顶部/底部悬浮 HUD 与听书控制条采用功能层 Liquid Glass Regular 变体。
+/// 原生沉浸式阅读器（Apple Books 优雅纸感排版 + 功能层 Liquid Glass 悬浮 HUD + 实时响应排版自定义）
 struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
-    @Query private var sourceRecords: [BookSourceRecord]
     @Query(sort: \ReplaceRuleRecord.sortOrder) private var replaceRules: [ReplaceRuleRecord]
 
     let book: Book
@@ -15,6 +13,7 @@ struct ReaderView: View {
     @State private var settings = AppSettings.shared
     @State private var tts = TTSService.shared
 
+    @State private var bookSource: LegadoBookSource? = nil
     @State private var chapters: [BookChapter] = []
     @State private var currentChapterIndex: Int = 0
     @State private var currentRawContent: String = ""
@@ -41,10 +40,6 @@ struct ReaderView: View {
 
     private var currentChapter: BookChapter? {
         chapters.indices.contains(currentChapterIndex) ? chapters[currentChapterIndex] : nil
-    }
-
-    private var bookSource: LegadoBookSource? {
-        sourceRecords.first(where: { $0.bookSourceUrl == book.origin })?.toLegadoSource()
     }
 
     private var chapterProgressText: String {
@@ -107,7 +102,6 @@ struct ReaderView: View {
                 }
             }
 
-            // 自动翻页悬浮指示胶囊
             if isAutoPaging {
                 VStack {
                     Spacer()
@@ -125,7 +119,6 @@ struct ReaderView: View {
                 }
             }
 
-            // 听书悬浮功能层 Liquid Glass 控制条（含定时关闭与上下章控制）
             if tts.isSpeaking {
                 VStack {
                     Spacer()
@@ -149,7 +142,6 @@ struct ReaderView: View {
                 .transition(.opacity)
             }
 
-            // 功能层 Liquid Glass 上下悬浮 HUD
             if showHUD {
                 VStack {
                     topGlassHUD
@@ -159,7 +151,7 @@ struct ReaderView: View {
                 .transition(.opacity)
             }
         }
-        .statusBarHidden(!showHUD)
+        .statusBarHidden(settings.hideStatusBar && !showHUD)
         .preferredColorScheme(theme.isDark ? .dark : .light)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
@@ -174,6 +166,9 @@ struct ReaderView: View {
             saveReadingProgress()
         }
         .task { await initializeReader() }
+        .onChange(of: settings.layoutSignature) { _, _ in
+            applyPurifyAndPaginate()
+        }
         .onChange(of: currentPageIndex) { _, _ in saveReadingProgress() }
         .sheet(isPresented: $showChapterList) {
             ChapterListSheet(
@@ -219,23 +214,32 @@ struct ReaderView: View {
         }
     }
 
-    // MARK: - 阅读内容画布（4 种翻页模式）
+    // MARK: - 阅读内容画布（4 种翻页模式，严格纯色无玻璃）
 
     @ViewBuilder
     private func readerCanvas(theme: ReaderTheme, size: CGSize) -> some View {
         switch settings.pageTurnMode {
         case .scroll:
+            let paragraphs = ContentPurifier.formatParagraphs(currentPurifiedContent, indent: settings.indentParagraph)
+                .components(separatedBy: "\n")
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text(currentChapter?.title ?? "")
-                        .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + 5)).bold())
-                        .foregroundStyle(theme.textColor)
-                        .padding(.top, 20)
+                VStack(alignment: settings.titleAlignment == 1 ? .center : .leading, spacing: CGFloat(settings.paragraphSpacing)) {
+                    if settings.titleAlignment != 2 {
+                        Text(currentChapter?.title ?? "")
+                            .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + 5), weightLevel: 2))
+                            .foregroundStyle(theme.textColor)
+                            .frame(maxWidth: .infinity, alignment: settings.titleAlignment == 1 ? .center : .leading)
+                            .padding(.top, CGFloat(settings.verticalMargin + 8))
+                    }
 
-                    Text(ContentPurifier.formatParagraphs(currentPurifiedContent, indent: settings.indentParagraph))
-                        .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize)))
-                        .foregroundStyle(theme.textColor)
-                        .lineSpacing(CGFloat(settings.lineSpacing))
+                    ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
+                        Text(para)
+                            .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize), weightLevel: settings.fontWeightLevel))
+                            .tracking(CGFloat(settings.letterSpacing))
+                            .foregroundStyle(theme.textColor)
+                            .lineSpacing(CGFloat(settings.lineSpacing))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
 
                     HStack(spacing: 14) {
                         Button { goPreviousChapter() } label: {
@@ -269,6 +273,7 @@ struct ReaderView: View {
                 currentPageIndex: $currentPageIndex,
                 theme: theme,
                 horizontalMargin: CGFloat(settings.horizontalMargin),
+                verticalMargin: CGFloat(settings.verticalMargin),
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 onTapCenter: {
@@ -286,6 +291,8 @@ struct ReaderView: View {
                 transitionStyle: settings.pageTurnMode == .curl ? .pageCurl : .scroll,
                 theme: theme,
                 horizontalMargin: CGFloat(settings.horizontalMargin),
+                verticalMargin: CGFloat(settings.verticalMargin),
+                layoutSignature: settings.layoutSignature,
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 onTapCenter: {
@@ -299,7 +306,7 @@ struct ReaderView: View {
         }
     }
 
-    // MARK: - 功能层 Liquid Glass 顶部悬浮 HUD（Regular 变体）
+    // MARK: - 功能层 Liquid Glass 顶部悬浮 HUD
 
     private var topGlassHUD: some View {
         HStack(spacing: 10) {
@@ -328,9 +335,7 @@ struct ReaderView: View {
 
             Spacer()
 
-            Button {
-                showBookSearch = true
-            } label: {
+            Button { showBookSearch = true } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.subheadline)
                     .frame(width: 34, height: 34)
@@ -409,7 +414,7 @@ struct ReaderView: View {
         .padding(.top, 8)
     }
 
-    // MARK: - 功能层 Liquid Glass 底部悬浮 HUD（Regular 变体）
+    // MARK: - 功能层 Liquid Glass 底部悬浮 HUD（突出 Apple Books 风格 Aa 排版入口）
 
     private var bottomGlassHUD: some View {
         VStack(spacing: 14) {
@@ -452,7 +457,18 @@ struct ReaderView: View {
                     settings.toggleNightMode()
                     repaginate()
                 }
-                hudActionButton(icon: "textformat.size", label: "设置") { showSettingsSheet = true }
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    VStack(spacing: 4) {
+                        Text("Aa")
+                            .font(.system(size: 18, weight: .bold, design: .serif))
+                        Text("主题与排版")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.plain)
             }
         }
         .foregroundStyle(.primary)
@@ -499,20 +515,17 @@ struct ReaderView: View {
                 Button("30 分钟后关闭") { tts.setSleepTimer(minutes: 30) }
                 Button("60 分钟后关闭") { tts.setSleepTimer(minutes: 60) }
             } label: {
-                Image(systemName: "timer")
-                    .font(.subheadline)
+                Image(systemName: "timer").font(.subheadline)
             }
             .accessibilityLabel("听书定时关闭")
 
             Button { tts.togglePauseResume() } label: {
-                Image(systemName: tts.isPaused ? "play.fill" : "pause.fill")
-                    .font(.subheadline)
+                Image(systemName: tts.isPaused ? "play.fill" : "pause.fill").font(.subheadline)
             }
             .accessibilityLabel(tts.isPaused ? "继续朗读" : "暂停朗读")
 
             Button { tts.stop() } label: {
-                Image(systemName: "xmark")
-                    .font(.caption.bold())
+                Image(systemName: "xmark").font(.caption.bold())
             }
             .accessibilityLabel("停止听书")
         }
@@ -521,7 +534,7 @@ struct ReaderView: View {
         .liquidGlassSurface(variant: .regular, cornerRadius: 22, padding: 0)
     }
 
-    // MARK: - 自动翻页逻辑
+    // MARK: - 自动翻页与加载逻辑
 
     private func startAutoPaging() {
         stopAutoPaging()
@@ -551,9 +564,12 @@ struct ReaderView: View {
         autoPageTask = nil
     }
 
-    // MARK: - 加载、预缓存与排版逻辑
-
     private func initializeReader() async {
+        if !book.isLocal {
+            let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+            bookSource = await actor.fetchFullSource(url: book.origin)
+        }
+
         let targetUrl = book.bookUrl
         let descriptor = FetchDescriptor<BookChapter>(
             predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl },
@@ -809,7 +825,7 @@ struct ReaderView: View {
     }
 }
 
-/// 书内全文搜索弹窗（支持在已缓存章节与本地书籍全部章节中检索关键词并跳转）
+/// 书内全文搜索弹窗
 struct BookSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
     let book: Book
@@ -840,17 +856,10 @@ struct BookSearchSheet: View {
                     ContentUnavailableView("未找到匹配内容", systemImage: "magnifyingglass", description: Text("在线书籍仅检索已缓存章节，本地书籍支持全文检索"))
                 } else {
                     ForEach(hits) { hit in
-                        Button {
-                            onJumpToChapter(hit.chapterIndex)
-                        } label: {
+                        Button { onJumpToChapter(hit.chapterIndex) } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(hit.chapterTitle)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Text(hit.snippet)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                Text(hit.chapterTitle).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                Text(hit.snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
                             .padding(.vertical, 2)
                         }
@@ -875,12 +884,7 @@ struct BookSearchSheet: View {
         hits = []
         var found: [Hit] = []
         for ch in chapters {
-            let text: String?
-            if book.isLocal {
-                text = try? LocalBookImporter.loadLocalChapterContent(book: book, chapter: ch)
-            } else {
-                text = ch.cachedContent
-            }
+            let text: String? = book.isLocal ? (try? LocalBookImporter.loadLocalChapterContent(book: book, chapter: ch)) : ch.cachedContent
             guard let body = text, let range = body.range(of: q, options: .caseInsensitive) else { continue }
             let start = body.index(range.lowerBound, offsetBy: -20, limitedBy: body.startIndex) ?? body.startIndex
             let end = body.index(range.upperBound, offsetBy: 40, limitedBy: body.endIndex) ?? body.endIndex

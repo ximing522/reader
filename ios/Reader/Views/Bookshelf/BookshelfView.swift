@@ -2,12 +2,11 @@ import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
 
-/// 书架主页（遵循 Apple HIG：功能层分段/批量栏用 Liquid Glass，书架列表卡片用中性不透明底色，封面角标用 Clear 变体加遮罩）
+/// 书架主页（参考 Apple 图书 Apple Books：顶部「正在阅读」精选大卡 + 书库网格/列表 + 功能层 Liquid Glass 分组胶囊，零主线程书源查询）
 struct BookshelfView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \Book.durChapterTime, order: .reverse) private var allBooks: [Book]
     @Query(sort: \BookGroupRecord.sortOrder) private var groups: [BookGroupRecord]
-    @Query private var sourceRecords: [BookSourceRecord]
 
     @State private var settings = AppSettings.shared
     @State private var selectedGroupId: Int = -1 // -1 表示全部
@@ -15,13 +14,13 @@ struct BookshelfView: View {
     @State private var isRefreshing: Bool = false
     @State private var refreshProgress: String = ""
 
-    // 批量管理模式（对齐安卓阅读「书架管理」）
     @State private var isBatchManaging: Bool = false
     @State private var selectedBookUrls: Set<String> = []
     @State private var showBatchGroupSheet: Bool = false
 
     @State private var showFileImporter: Bool = false
     @State private var showGroupManager: Bool = false
+    @State private var showTypographySettings: Bool = false
     @State private var showAddByURL: Bool = false
     @State private var addURLText: String = ""
 
@@ -55,13 +54,19 @@ struct BookshelfView: View {
         }
     }
 
+    /// Apple Books 风格「正在阅读」最近读过的第一本书
+    private var currentReadingBook: Book? {
+        guard !isBatchManaging, selectedGroupId == -1, searchText.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return nil
+        }
+        return allBooks.first
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             NeutralPageBackground()
 
             VStack(spacing: 0) {
-                groupFilterBar
-
                 if isRefreshing {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.8)
@@ -78,15 +83,37 @@ struct BookshelfView: View {
                         .padding(.bottom, 8)
                 }
 
-                if filteredBooks.isEmpty {
+                if allBooks.isEmpty {
                     emptyStateView
                 } else {
                     ScrollView {
-                        if settings.bookshelfLayout == .grid {
-                            gridContent
-                        } else {
-                            listContent
+                        VStack(alignment: .leading, spacing: 20) {
+                            if let spotlight = currentReadingBook {
+                                readingNowSpotlightCard(spotlight)
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 4)
+                            }
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                HIGSectionHeader(title: "书库", trailing: "\(filteredBooks.count) 本")
+                                    .padding(.horizontal, 16)
+
+                                groupFilterBar
+
+                                if filteredBooks.isEmpty {
+                                    Text("当前分组或搜索条件下暂无书籍")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .center)
+                                        .padding(.vertical, 40)
+                                } else if settings.bookshelfLayout == .grid {
+                                    gridContent
+                                } else {
+                                    listContent
+                                }
+                            }
                         }
+                        .padding(.bottom, isBatchManaging ? 90 : 28)
                     }
                     .refreshable {
                         await refreshBookshelfUpdates()
@@ -103,7 +130,7 @@ struct BookshelfView: View {
         }
         .navigationTitle(isBatchManaging ? "已选 \(selectedBookUrls.count) 本" : "书架")
         .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $searchText, prompt: "筛选书架书名或作者")
+        .searchable(text: $searchText, prompt: "搜索书架书名或作者")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 if isBatchManaging {
@@ -128,22 +155,30 @@ struct BookshelfView: View {
                 } else {
                     HStack(spacing: 12) {
                         Button {
+                            showTypographySettings = true
+                        } label: {
+                            Text("Aa")
+                                .font(.system(size: 16, weight: .semibold, design: .serif))
+                        }
+                        .accessibilityLabel("阅读排版与个性化设置")
+
+                        Button {
                             Task { await refreshBookshelfUpdates() }
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
                         .disabled(isRefreshing)
+                        .accessibilityLabel("刷新书架章节")
 
                         Menu {
-                            Button {
-                                showFileImporter = true
-                            } label: {
+                            Button { showFileImporter = true } label: {
                                 Label("导入本地书籍 (TXT/EPUB/PDF)", systemImage: "doc.badge.plus")
                             }
-                            Button {
-                                showAddByURL = true
-                            } label: {
+                            Button { showAddByURL = true } label: {
                                 Label("通过网址添加书籍", systemImage: "link.badge.plus")
+                            }
+                            Button { showTypographySettings = true } label: {
+                                Label("阅读排版与主题个性化", systemImage: "textformat.size")
                             }
                             Divider()
                             Button {
@@ -166,9 +201,7 @@ struct BookshelfView: View {
                             }
                             Menu("排序方式") {
                                 ForEach(BookshelfSortOrder.allCases) { order in
-                                    Button {
-                                        settings.bookshelfSort = order
-                                    } label: {
+                                    Button { settings.bookshelfSort = order } label: {
                                         if settings.bookshelfSort == order {
                                             Label(order.rawValue, systemImage: "checkmark")
                                         } else {
@@ -177,9 +210,7 @@ struct BookshelfView: View {
                                     }
                                 }
                             }
-                            Button {
-                                showGroupManager = true
-                            } label: {
+                            Button { showGroupManager = true } label: {
                                 Label("分组管理", systemImage: "folder.badge.gearshape")
                             }
                         } label: {
@@ -232,6 +263,9 @@ struct BookshelfView: View {
                 })
             }
         }
+        .sheet(isPresented: $showTypographySettings) {
+            ReaderSettingsSheet()
+        }
         .sheet(item: $changeSourceBook) { book in
             ChangeSourceSheet(book: book)
         }
@@ -271,7 +305,69 @@ struct BookshelfView: View {
         }
     }
 
-    // MARK: - 功能层：Liquid Glass 分组筛选胶囊条（Regular 变体）
+    // MARK: - Apple Books 风格「正在阅读」顶部精选卡片（内容层纯纸感卡片，无玻璃）
+
+    private func readingNowSpotlightCard(_ book: Book) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HIGSectionHeader(title: "正在阅读")
+
+            Button {
+                readingBook = book
+            } label: {
+                HStack(spacing: 16) {
+                    BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 8)
+                        .frame(width: 82, height: 116)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(book.name)
+                            .font(.system(.headline, design: .serif, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+
+                        Text("\(book.author) · \(book.originName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Text(book.durChapterTitle ?? "尚未开始阅读")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 2)
+
+                        HStack(spacing: 10) {
+                            ProgressView(value: book.readingProgress)
+                                .tint(Color.accentColor)
+                            Text("\(Int(book.readingProgress * 100))%")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack {
+                            Text("继续阅读")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Color.accentColor, in: Capsule())
+                            Spacer()
+                            if book.unreadChapterCount > 0 {
+                                Text("余 \(book.unreadChapterCount) 章")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .contentSurfaceCard(cornerRadius: 22, padding: 16)
+            }
+            .buttonStyle(.plain)
+            .contextMenu { bookContextMenu(for: book) }
+        }
+    }
+
+    // MARK: - 功能层：Liquid Glass 分组胶囊筛选栏（Regular 变体）
 
     private var groupFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -283,7 +379,7 @@ struct BookshelfView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.vertical, 4)
         }
     }
 
@@ -308,9 +404,7 @@ struct BookshelfView: View {
 
     private var batchManagementBar: some View {
         HStack(spacing: 12) {
-            Button {
-                showBatchGroupSheet = true
-            } label: {
+            Button { showBatchGroupSheet = true } label: {
                 Label("移动分组", systemImage: "folder")
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
@@ -336,11 +430,11 @@ struct BookshelfView: View {
         .liquidGlassSurface(variant: .regular, cornerRadius: 24, padding: 8)
     }
 
-    // MARK: - 内容层：网格视图（仅封面角标使用 Clear over Media 变体）
+    // MARK: - Apple Books 书库网格视图
 
     private var gridContent: some View {
-        let columns = [GridItem(.adaptive(minimum: 102, maximum: 130), spacing: 14)]
-        return LazyVGrid(columns: columns, spacing: 18) {
+        let columns = [GridItem(.adaptive(minimum: 100, maximum: 128), spacing: 16)]
+        return LazyVGrid(columns: columns, spacing: 22) {
             ForEach(filteredBooks) { book in
                 let isSelected = selectedBookUrls.contains(book.bookUrl)
                 Button {
@@ -350,12 +444,12 @@ struct BookshelfView: View {
                         readingBook = book
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 7) {
                         ZStack(alignment: .topTrailing) {
-                            BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 14)
-                                .aspectRatio(0.72, contentMode: .fit)
+                            BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 8)
+                                .aspectRatio(0.68, contentMode: .fit)
 
-                            // 封面照片上的浮标：采用 Clear 变体 + ~35% 深色遮罩保证亮背景对比度
+                            // 仅封面照片浮标使用 Clear 变体 + 35% 深色保护遮罩
                             HStack(spacing: 4) {
                                 if isBatchManaging {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
@@ -390,7 +484,7 @@ struct BookshelfView: View {
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
 
-                        Text(book.durChapterTitle ?? book.author)
+                        Text(book.totalChapterNum > 0 ? "\(Int(book.readingProgress * 100))% · \(book.author)" : book.author)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -404,10 +498,9 @@ struct BookshelfView: View {
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
-        .padding(.bottom, 24)
     }
 
-    // MARK: - 内容层：列表视图（不透明中性系统卡片，零玻璃材质）
+    // MARK: - Apple Books 书库列表视图
 
     private var listContent: some View {
         LazyVStack(spacing: 10) {
@@ -427,8 +520,8 @@ struct BookshelfView: View {
                                 .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                         }
 
-                        BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 10)
-                            .frame(width: 60, height: 84)
+                        BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 7)
+                            .frame(width: 56, height: 80)
 
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
@@ -452,14 +545,10 @@ struct BookshelfView: View {
                                 }
                             }
 
-                            HStack(spacing: 6) {
-                                Text(book.author)
-                                Text("·")
-                                Text(book.originName)
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            Text("\(book.author) · \(book.originName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
 
                             Text("读至：\(book.durChapterTitle ?? "尚未开始阅读")")
                                 .font(.caption)
@@ -474,7 +563,7 @@ struct BookshelfView: View {
                             }
                         }
                     }
-                    .contentSurfaceCard(cornerRadius: 20, padding: 12)
+                    .contentSurfaceCard(cornerRadius: 18, padding: 12)
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
@@ -483,8 +572,7 @@ struct BookshelfView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 24)
+        .padding(.top, 6)
     }
 
     private func toggleSelection(_ book: Book) {
@@ -497,11 +585,7 @@ struct BookshelfView: View {
 
     @ViewBuilder
     private func bookContextMenu(for book: Book) -> some View {
-        Button {
-            detailBook = book
-        } label: {
-            Label("书籍详情", systemImage: "info.circle")
-        }
+        Button { detailBook = book } label: { Label("书籍详情", systemImage: "info.circle") }
         Button {
             book.isPinned.toggle()
             try? modelContext.save()
@@ -509,23 +593,11 @@ struct BookshelfView: View {
             Label(book.isPinned ? "取消置顶" : "置顶书籍", systemImage: book.isPinned ? "pin.slash" : "pin")
         }
         if !book.isLocal {
-            Button {
-                changeSourceBook = book
-            } label: {
-                Label("切换书源", systemImage: "arrow.triangle.2.circlepath")
-            }
+            Button { changeSourceBook = book } label: { Label("切换书源", systemImage: "arrow.triangle.2.circlepath") }
         }
-        Button {
-            assignGroupBook = book
-        } label: {
-            Label("移动分组", systemImage: "folder")
-        }
+        Button { assignGroupBook = book } label: { Label("移动分组", systemImage: "folder") }
         Divider()
-        Button(role: .destructive) {
-            deleteBook(book)
-        } label: {
-            Label("移出书架", systemImage: "trash")
-        }
+        Button(role: .destructive) { deleteBook(book) } label: { Label("移出书架", systemImage: "trash") }
     }
 
     private var downloadBanner: some View {
@@ -533,11 +605,8 @@ struct BookshelfView: View {
         return HStack(spacing: 10) {
             ProgressView()
             VStack(alignment: .leading, spacing: 2) {
-                Text("正在缓存《\(mgr.downloadingBookName)》")
-                    .font(.caption.weight(.semibold))
-                Text("\(mgr.completedCount) / \(mgr.totalCount) 章")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                Text("正在缓存《\(mgr.downloadingBookName)》").font(.caption.weight(.semibold))
+                Text("\(mgr.completedCount) / \(mgr.totalCount) 章").font(.caption2).foregroundStyle(.secondary)
             }
             Spacer()
             Button("取消") { mgr.cancel() }
@@ -550,24 +619,22 @@ struct BookshelfView: View {
     private var emptyStateView: some View {
         VStack(spacing: 18) {
             Spacer()
-            Image(systemName: "books.vertical.fill")
-                .font(.system(size: 48))
+            Image(systemName: "book.closed.fill")
+                .font(.system(size: 46))
                 .foregroundStyle(Color.accentColor)
                 .padding(22)
-                .contentSurfaceCard(cornerRadius: 26, padding: 0)
+                .contentSurfaceCard(cornerRadius: 24, padding: 0)
 
             Text("书架空空如也")
                 .font(.title2.weight(.bold))
 
-            Text("导入本地 TXT / EPUB / PDF 书籍，或在「书源」导入 Legado 书源后前往「发现」搜索在线小说。")
+            Text("导入本地 TXT / EPUB / PDF 书籍，或在「书源」后台导入 Legado 书源后前往「发现」搜索在线小说。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 36)
 
-            Button {
-                showFileImporter = true
-            } label: {
+            Button { showFileImporter = true } label: {
                 Label("导入本地书籍", systemImage: "doc.badge.plus")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
@@ -580,7 +647,7 @@ struct BookshelfView: View {
         }
     }
 
-    // MARK: - 书架并发刷新章节
+    // MARK: - 书架并发刷新章节（使用后台 BookSourceStoreActor 按需加载书源）
 
     private func refreshBookshelfUpdates() async {
         let onlineBooks = allBooks.filter { !$0.isLocal && $0.canUpdate }
@@ -591,16 +658,12 @@ struct BookshelfView: View {
             refreshProgress = ""
         }
 
-        let sourceMap = Dictionary(uniqueKeysWithValues: sourceRecords.compactMap { rec -> (String, LegadoBookSource)? in
-            guard let s = rec.toLegadoSource() else { return nil }
-            return (s.bookSourceUrl, s)
-        })
-
+        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
         var done = 0
         for book in onlineBooks {
             done += 1
             refreshProgress = "更新中 (\(done)/\(onlineBooks.count)) \(book.name)"
-            guard let source = sourceMap[book.origin] else { continue }
+            guard let source = await actor.fetchFullSource(url: book.origin) else { continue }
             do {
                 let tocUrl = book.tocUrl.isEmpty ? book.bookUrl : book.tocUrl
                 let chapters = try await WebBookService.shared.fetchChapterList(bookUrl: book.bookUrl, tocUrl: tocUrl, source: source)
@@ -646,7 +709,8 @@ struct BookshelfView: View {
 
     private func addBookByURL(_ urlString: String) async {
         guard !urlString.isEmpty else { return }
-        let sources = sourceRecords.compactMap { $0.toLegadoSource() }
+        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let sources = await actor.fetchEnabledFullSources()
         let matched = sources.first { src in
             if let pat = src.bookUrlPattern, !pat.isEmpty,
                urlString.range(of: pat, options: .regularExpression) != nil {
@@ -659,7 +723,7 @@ struct BookshelfView: View {
         }
 
         guard let source = matched else {
-            alertMessage = "未找到匹配该网址的已导入书源"
+            alertMessage = "未找到匹配该网址的已启用书源"
             return
         }
 
@@ -703,7 +767,7 @@ struct BookshelfView: View {
     }
 }
 
-/// 分组管理弹窗（支持新建、重命名、显隐与删除）
+/// 分组管理弹窗
 struct GroupManageSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -758,9 +822,7 @@ struct GroupManageSheet: View {
             .navigationTitle("书架分组管理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                }
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
             }
             .alert("重命名分组", isPresented: Binding(
                 get: { renamingGroup != nil },
@@ -780,7 +842,7 @@ struct GroupManageSheet: View {
     }
 }
 
-/// 移动书籍分组弹窗（支持单本或批量）
+/// 移动书籍分组弹窗
 struct AssignGroupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -791,9 +853,7 @@ struct AssignGroupSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Button {
-                    assign(groupId: 0)
-                } label: {
+                Button { assign(groupId: 0) } label: {
                     HStack {
                         Text("未分组")
                         Spacer()
@@ -803,9 +863,7 @@ struct AssignGroupSheet: View {
                     }
                 }
                 ForEach(groups) { g in
-                    Button {
-                        assign(groupId: g.groupId)
-                    } label: {
+                    Button { assign(groupId: g.groupId) } label: {
                         HStack {
                             Text(g.name)
                             Spacer()
@@ -819,17 +877,13 @@ struct AssignGroupSheet: View {
             .navigationTitle("移动到分组 (\(books.count) 本)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
         }
     }
 
     private func assign(groupId: Int) {
-        for book in books {
-            book.groupId = groupId
-        }
+        for book in books { book.groupId = groupId }
         try? modelContext.save()
         onDone?()
         dismiss()

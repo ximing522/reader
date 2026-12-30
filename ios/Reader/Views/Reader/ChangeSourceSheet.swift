@@ -1,11 +1,10 @@
 import SwiftUI
 import SwiftData
 
-/// 一键换源弹窗（并发搜索全书源，显示最新章节与响应速度，点击秒切并自动对齐章节进度）
+/// 一键换源弹窗（使用 BookSourceStoreActor 后台获取书源，并发搜索同名书源，零主线程卡顿）
 struct ChangeSourceSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
-    @Query private var sourceRecords: [BookSourceRecord]
 
     let book: Book
     var onSwitched: (() -> Void)? = nil
@@ -28,7 +27,7 @@ struct ChangeSourceSheet: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial)
+                    .background(Color(.secondarySystemBackground))
                 }
 
                 List {
@@ -92,9 +91,7 @@ struct ChangeSourceSheet: View {
             .navigationTitle("切换书源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("重搜") { Task { await startSearch() } }
                         .disabled(isSearching || isSwitching)
@@ -107,7 +104,8 @@ struct ChangeSourceSheet: View {
     private func startSearch() async {
         candidates = []
         isSearching = true
-        let sources = sourceRecords.filter(\.enabled).compactMap { $0.toLegadoSource() }
+        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        let sources = await actor.fetchEnabledFullSources()
         await WebBookService.shared.findAlternativeSources(
             bookName: book.name,
             author: book.author,
@@ -125,9 +123,9 @@ struct ChangeSourceSheet: View {
     }
 
     private func switchTo(_ target: SearchBookItem) async {
-        guard let source = sourceRecords.first(where: { $0.bookSourceUrl == target.origin })?.toLegadoSource() else {
-            return
-        }
+        let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+        guard let source = await actor.fetchFullSource(url: target.origin) else { return }
+
         isSwitching = true
         statusText = "正在获取「\(target.originName)」目录…"
         defer { isSwitching = false }
@@ -144,11 +142,9 @@ struct ChangeSourceSheet: View {
             let oldTitle = book.durChapterTitle ?? ""
             let oldIndex = book.durChapterIndex
 
-            // 删除旧章节
             let oldChapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == oldBookUrl }))) ?? []
             for ch in oldChapters { modelContext.delete(ch) }
 
-            // 更新书源与 URL
             book.bookUrl = target.bookUrl
             book.tocUrl = info.tocUrl
             book.origin = target.origin
@@ -159,7 +155,6 @@ struct ChangeSourceSheet: View {
                 book.coverUrl = cover
             }
 
-            // 写入新章节
             for ch in newChapters {
                 modelContext.insert(BookChapter(
                     bookUrl: target.bookUrl,
@@ -172,7 +167,6 @@ struct ChangeSourceSheet: View {
                 ))
             }
 
-            // 智能对齐阅读章节（优先同名匹配，次选索引位置对齐）
             if !oldTitle.isEmpty, let matched = newChapters.first(where: { $0.title.contains(oldTitle) || oldTitle.contains($0.title) }) {
                 book.durChapterIndex = matched.index
                 book.durChapterTitle = matched.title

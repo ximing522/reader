@@ -1,10 +1,11 @@
 import SwiftUI
 import UIKit
 
-/// 阅读主题配色预设
+/// 阅读主题配色预设（参考 Apple 图书 Apple Books 纸感主题体系 + 护眼/夜间）
 struct ReaderTheme: Identifiable, Hashable {
     let id: String
     let name: String
+    let subtitle: String
     let backgroundHex: String
     let textHex: String
     let secondaryTextHex: String
@@ -17,42 +18,43 @@ struct ReaderTheme: Identifiable, Hashable {
     var uiTextColor: UIColor { UIColor(hex: textHex) }
 
     static let presets: [ReaderTheme] = [
-        ReaderTheme(id: "parchment", name: "羊皮纸", backgroundHex: "#F5EFE0", textHex: "#2C261F", secondaryTextHex: "#7A6F61", isDark: false),
-        ReaderTheme(id: "paper", name: "素雅白", backgroundHex: "#FAF9F6", textHex: "#1E1E1E", secondaryTextHex: "#6E6E73", isDark: false),
-        ReaderTheme(id: "green", name: "护眼绿", backgroundHex: "#DCEAD6", textHex: "#223322", secondaryTextHex: "#556E55", isDark: false),
-        ReaderTheme(id: "warm", name: "暖杏黄", backgroundHex: "#F7E7CE", textHex: "#3B2D1F", secondaryTextHex: "#826C55", isDark: false),
-        ReaderTheme(id: "slate", name: "浅青灰", backgroundHex: "#E8ECEF", textHex: "#222A30", secondaryTextHex: "#64727D", isDark: false),
-        ReaderTheme(id: "night", name: "深邃夜", backgroundHex: "#1C1C1E", textHex: "#C7C7CC", secondaryTextHex: "#7C7C82", isDark: true),
-        ReaderTheme(id: "oled", name: "纯黑护眼", backgroundHex: "#000000", textHex: "#A8A8B0", secondaryTextHex: "#63636B", isDark: true)
+        ReaderTheme(id: "paper", name: "纸张", subtitle: "Apple Books 经典暖纸", backgroundHex: "#F7F3E9", textHex: "#26231F", secondaryTextHex: "#7A7368", isDark: false),
+        ReaderTheme(id: "original", name: "原色白", subtitle: "纯净清晰纸白", backgroundHex: "#FFFFFF", textHex: "#1D1D1F", secondaryTextHex: "#6E6E73", isDark: false),
+        ReaderTheme(id: "calm", name: "羊皮纸", subtitle: "柔和暖杏色", backgroundHex: "#EFE6D5", textHex: "#332B22", secondaryTextHex: "#7E7060", isDark: false),
+        ReaderTheme(id: "focus", name: "护眼绿", subtitle: "柔和豆沙纸", backgroundHex: "#DDE8D8", textHex: "#223022", secondaryTextHex: "#556855", isDark: false),
+        ReaderTheme(id: "quiet", name: "静谧灰", subtitle: "低对比暗灰", backgroundHex: "#464649", textHex: "#E5E5EA", secondaryTextHex: "#AEAEB2", isDark: true),
+        ReaderTheme(id: "night", name: "深夜墨", subtitle: "舒适夜间阅读", backgroundHex: "#1C1C1E", textHex: "#C7C7CC", secondaryTextHex: "#8E8E93", isDark: true),
+        ReaderTheme(id: "oled", name: "纯黑", subtitle: "OLED 极致护眼", backgroundHex: "#000000", textHex: "#B0B0B8", secondaryTextHex: "#6E6E73", isDark: true)
     ]
 
     static func byId(_ id: String) -> ReaderTheme {
-        presets.first(where: { $0.id == id }) ?? presets[0]
+        if id == "parchment" { return presets[0] }
+        return presets.first(where: { $0.id == id }) ?? presets[0]
     }
 }
 
 enum PageTurnMode: String, CaseIterable, Identifiable {
-    case slide = "slide"
-    case cover = "cover"
     case curl = "curl"
+    case cover = "cover"
+    case slide = "slide"
     case scroll = "scroll"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .slide: return "左右平滑"
-        case .cover: return "覆盖翻页"
         case .curl: return "仿真翻页"
+        case .cover: return "覆盖翻页"
+        case .slide: return "左右平滑"
         case .scroll: return "上下滚动"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .slide: return "rectangle.portrait.on.rectangle.portrait"
-        case .cover: return "square.stack.fill"
         case .curl: return "book.pages"
+        case .cover: return "square.stack.fill"
+        case .slide: return "rectangle.portrait.on.rectangle.portrait"
         case .scroll: return "scroll"
         }
     }
@@ -75,35 +77,45 @@ enum ReaderFontFamily: String, CaseIterable, Identifiable {
     case system = "系统默认"
     case songti = "宋体"
     case kaiti = "楷体"
+    case yuanti = "圆体"
     case heiti = "黑体"
-    case pingfang = "苹方"
 
     var id: String { rawValue }
 
-    func uiFont(size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+    func uiFont(size: CGFloat, weightLevel: Int = 0) -> UIFont {
+        let weight: UIFont.Weight = weightLevel == 2 ? .semibold : (weightLevel == 1 ? .medium : .regular)
         switch self {
         case .system:
             return UIFont.systemFont(ofSize: size, weight: weight)
         case .songti:
-            return UIFont(name: "STSongti-SC-Regular", size: size)
+            let name = weightLevel >= 2 ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
+            return UIFont(name: name, size: size)
                 ?? UIFont(name: "Songti SC", size: size)
                 ?? UIFont.systemFont(ofSize: size, weight: weight)
         case .kaiti:
-            return UIFont(name: "STKaitiSC-Regular", size: size)
+            let name = weightLevel >= 2 ? "STKaitiSC-Bold" : "STKaitiSC-Regular"
+            return UIFont(name: name, size: size)
                 ?? UIFont(name: "Kaiti SC", size: size)
                 ?? UIFont.systemFont(ofSize: size, weight: weight)
-        case .heiti:
-            return UIFont(name: "STHeitiSC-Light", size: size)
-                ?? UIFont(name: "Heiti SC", size: size)
+        case .yuanti:
+            let name = weightLevel >= 2 ? "STYuanti-SC-Bold" : "STYuanti-SC-Regular"
+            return UIFont(name: name, size: size)
+                ?? UIFont(name: "Yuanti SC", size: size)
                 ?? UIFont.systemFont(ofSize: size, weight: weight)
-        case .pingfang:
-            return UIFont(name: "PingFangSC-Regular", size: size)
+        case .heiti:
+            let name = weightLevel >= 2 ? "PingFangSC-Semibold" : (weightLevel == 1 ? "PingFangSC-Medium" : "PingFangSC-Regular")
+            return UIFont(name: name, size: size)
                 ?? UIFont.systemFont(ofSize: size, weight: weight)
         }
     }
 
-    func swiftUIFont(size: CGFloat) -> Font {
-        Font(uiFont(size: size))
+    func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        let lvl = weight == .bold || weight == .semibold ? 2 : (weight == .medium ? 1 : 0)
+        return uiFont(size: size, weightLevel: lvl)
+    }
+
+    func swiftUIFont(size: CGFloat, weightLevel: Int = 0) -> Font {
+        Font(uiFont(size: size, weightLevel: weightLevel))
     }
 }
 
@@ -119,7 +131,7 @@ extension Color {
         case 6:
             (r, g, b) = ((int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
         default:
-            (r, g, b) = (245, 239, 224)
+            (r, g, b) = (247, 243, 233)
         }
         self.init(.sRGB, red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255, opacity: 1)
     }

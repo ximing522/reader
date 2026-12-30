@@ -3,59 +3,36 @@ import SwiftData
 import UniformTypeIdentifiers
 import UIKit
 
-/// 书源管理主页（HIG 中性列表 + 功能层分组胶囊 + URL/剪贴板/文件导入 + 导出 JSON 文件 + 批量校验与分组管理）
+/// 书源管理主页（全异步后台 @ModelActor 架构：大批量导入带实时进度条、零主线程阻塞、分页渲染 + 200ms 防抖检索）
 struct BookSourceListView: View {
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \BookSourceRecord.customOrder) private var records: [BookSourceRecord]
+
+    @State private var items: [BookSourceSummary] = []
+    @State private var totalMatched: Int = 0
+    @State private var stats = BookSourceStats(totalCount: 0, enabledCount: 0, groups: ["全部", "已启用", "已禁用"])
+    @State private var isLoadingList: Bool = false
 
     @State private var searchText: String = ""
     @State private var selectedGroup: String = "全部"
+    @State private var searchDebounceTask: Task<Void, Never>? = nil
+
     @State private var showURLImport: Bool = false
     @State private var importURLText: String = ""
     @State private var showFileImporter: Bool = false
     @State private var showNewSourceEditor: Bool = false
-    @State private var editingRecord: BookSourceRecord? = nil
+    @State private var editingSourceUrl: String? = nil
     @State private var showBatchRenameGroup: Bool = false
     @State private var batchGroupNameText: String = ""
     @State private var exportFileURL: URL? = nil
 
+    // 后台导入与校验进度状态
+    @State private var isImporting: Bool = false
+    @State private var importProgress: (done: Int, total: Int) = (0, 0)
     @State private var isCheckingSources: Bool = false
     @State private var checkProgressText: String = ""
-    @State private var isImporting: Bool = false
     @State private var alertMessage: String? = nil
 
-    private var allGroups: [String] {
-        var set = Set<String>()
-        for rec in records {
-            let parts = rec.bookSourceGroup
-                .components(separatedBy: CharacterSet(charactersIn: ",，;；"))
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            for p in parts { set.insert(p) }
-        }
-        return ["全部", "已启用", "已禁用"] + set.sorted()
-    }
-
-    private var filteredRecords: [BookSourceRecord] {
-        var list = records
-        if selectedGroup == "已启用" {
-            list = list.filter(\.enabled)
-        } else if selectedGroup == "已禁用" {
-            list = list.filter { !$0.enabled }
-        } else if selectedGroup != "全部" {
-            list = list.filter { $0.bookSourceGroup.localizedCaseInsensitiveContains(selectedGroup) }
-        }
-
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty {
-            list = list.filter {
-                $0.bookSourceName.localizedCaseInsensitiveContains(q)
-                || $0.bookSourceUrl.localizedCaseInsensitiveContains(q)
-                || $0.bookSourceGroup.localizedCaseInsensitiveContains(q)
-            }
-        }
-        return list
-    }
+    private let pageSize = 80
 
     var body: some View {
         ZStack {
@@ -64,10 +41,12 @@ struct BookSourceListView: View {
             VStack(spacing: 0) {
                 groupBar
 
-                if isCheckingSources || isImporting {
+                if isImporting {
+                    importProgressBanner
+                } else if isCheckingSources {
                     HStack(spacing: 8) {
-                        ProgressView().scaleEffect(0.8)
-                        Text(isImporting ? "正在解析导入书源…" : checkProgressText)
+                        ProgressView().scaleEffect(0.85)
+                        Text(checkProgressText)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -76,105 +55,78 @@ struct BookSourceListView: View {
                     .padding(.vertical, 8)
                 }
 
-                if filteredRecords.isEmpty {
+                if items.isEmpty && !isLoadingList && !isImporting {
                     emptyView
                 } else {
                     List {
-                        ForEach(filteredRecords) { rec in
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(rec.bookSourceName)
-                                            .font(.headline)
-                                            .lineLimit(1)
-                                        if !rec.bookSourceGroup.isEmpty {
-                                            Text(rec.bookSourceGroup)
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
-                                                .background(Color(.tertiarySystemFill), in: Capsule())
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
+                        ForEach(items) { item in
+                            sourceRow(item)
+                                .onAppear {
+                                    if item.id == items.last?.id && items.count < totalMatched {
+                                        Task { await loadMore() }
                                     }
-                                    Text(rec.bookSourceUrl)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
                                 }
-                                .contentShape(Rectangle())
-                                .onTapGesture { editingRecord = rec }
+                        }
 
+                        if items.count < totalMatched {
+                            HStack {
                                 Spacer()
-
-                                Toggle("启用 \(rec.bookSourceName)", isOn: Binding(
-                                    get: { rec.enabled },
-                                    set: { rec.enabled = $0; try? modelContext.save() }
-                                ))
-                                .labelsHidden()
-                            }
-                            .swipeActions(edge: .trailing) {
-                                Button(role: .destructive) {
-                                    modelContext.delete(rec)
-                                    try? modelContext.save()
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                                Button("加载更多（已显示 \(items.count) / \(totalMatched)）") {
+                                    Task { await loadMore() }
                                 }
-                                Button {
-                                    editingRecord = rec
-                                } label: {
-                                    Label("编辑/调试", systemImage: "wrench.and.screwdriver")
-                                }
-                                .tint(.accentColor)
+                                .font(.footnote.weight(.medium))
+                                Spacer()
                             }
+                            .padding(.vertical, 6)
                         }
                     }
                     .listStyle(.insetGrouped)
                 }
             }
         }
-        .navigationTitle("书源 (\(records.filter(\.enabled).count)/\(records.count))")
+        .navigationTitle("书源 (\(stats.enabledCount)/\(stats.totalCount))")
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $searchText, prompt: "搜索书源名称、分组或网址")
+        .onChange(of: searchText) { _, _ in
+            scheduleDebouncedReload()
+        }
+        .onChange(of: selectedGroup) { _, _ in
+            Task { await reloadFirstPage() }
+        }
+        .task {
+            await reloadFirstPage()
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
-                    Button {
-                        showURLImport = true
-                    } label: {
+                    Button { showURLImport = true } label: {
                         Label("网络导入 (URL)", systemImage: "link.badge.plus")
                     }
-                    Button {
-                        importFromClipboard()
-                    } label: {
+                    Button { importFromClipboard() } label: {
                         Label("剪贴板导入 JSON", systemImage: "doc.on.clipboard")
                     }
-                    Button {
-                        showFileImporter = true
-                    } label: {
+                    Button { showFileImporter = true } label: {
                         Label("本地文件导入 (.json)", systemImage: "folder.badge.plus")
                     }
-                    Button {
-                        showNewSourceEditor = true
-                    } label: {
+                    Button { showNewSourceEditor = true } label: {
                         Label("新建书源", systemImage: "plus.square")
                     }
                     Divider()
                     Button {
-                        Task { await checkSourcesHealth() }
+                        Task { await checkCurrentSourcesHealth() }
                     } label: {
                         Label("校验当前列表书源有效性", systemImage: "checkmark.shield")
                     }
-                    .disabled(isCheckingSources || filteredRecords.isEmpty)
+                    .disabled(isCheckingSources || items.isEmpty)
                     Button {
-                        batchToggleEnabled(true)
+                        Task { await batchToggleEnabled(true) }
                     } label: {
-                        Label("启用当前列表全部书源", systemImage: "checkmark.circle")
+                        Label("启用当前筛选全部书源", systemImage: "checkmark.circle")
                     }
                     Button {
-                        batchToggleEnabled(false)
+                        Task { await batchToggleEnabled(false) }
                     } label: {
-                        Label("禁用当前列表全部书源", systemImage: "xmark.circle")
+                        Label("禁用当前筛选全部书源", systemImage: "xmark.circle")
                     }
                     Button {
                         batchGroupNameText = selectedGroup == "全部" ? "" : selectedGroup
@@ -184,18 +136,18 @@ struct BookSourceListView: View {
                     }
                     Divider()
                     Button {
-                        exportAllSourcesToClipboard()
+                        Task { await exportToClipboard() }
                     } label: {
                         Label("复制当前书源 JSON", systemImage: "doc.on.doc")
                     }
                     Button {
-                        prepareExportFile()
+                        Task { await prepareExportFile() }
                     } label: {
                         Label("导出 bookSource.json 文件", systemImage: "square.and.arrow.up")
                     }
                     Divider()
                     Button(role: .destructive) {
-                        deleteDisabledSources()
+                        Task { await deleteDisabledSources() }
                     } label: {
                         Label("删除全部已禁用书源", systemImage: "trash")
                     }
@@ -203,6 +155,7 @@ struct BookSourceListView: View {
                     Image(systemName: "plus.circle.fill")
                 }
                 .accessibilityLabel("书源操作菜单")
+                .disabled(isImporting)
             }
         }
         .alert("网络导入书源", isPresented: $showURLImport) {
@@ -216,15 +169,14 @@ struct BookSourceListView: View {
                 Task { await importFromURL(url) }
             }
         } message: {
-            Text("支持单个书源或书源合集 JSON 链接（完全兼容安卓阅读 3.0 书源）")
+            Text("支持单个书源或数千条书源合集链接，后台异步分批导入不卡顿")
         }
         .alert("批量设置书源分组", isPresented: $showBatchRenameGroup) {
             TextField("输入新分组名称（留空清除分组）", text: $batchGroupNameText)
             Button("取消", role: .cancel) {}
-            Button("应用到当前 \(filteredRecords.count) 个书源") {
+            Button("应用") {
                 let g = batchGroupNameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                for rec in filteredRecords { rec.bookSourceGroup = g }
-                try? modelContext.save()
+                Task { await batchAssignGroup(g) }
             }
         }
         .fileImporter(
@@ -232,30 +184,29 @@ struct BookSourceListView: View {
             allowedContentTypes: [.json, .plainText],
             allowsMultipleSelection: true
         ) { result in
-            switch result {
-            case .success(let urls):
-                var total = 0
-                for url in urls {
-                    let accessed = url.startAccessingSecurityScopedResource()
-                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url),
-                       let count = try? saveSources(from: data) {
-                        total += count
-                    }
-                }
-                alertMessage = total > 0 ? "成功导入 \(total) 个书源" : "未能从文件中解析出有效书源"
-            case .failure(let err):
+            if case .success(let urls) = result {
+                Task { await importFromFiles(urls) }
+            } else if case .failure(let err) = result {
                 alertMessage = "打开文件失败：\(err.localizedDescription)"
             }
         }
-        .sheet(item: $editingRecord) { rec in
-            NavigationStack {
-                BookSourceEditorView(existingRecord: rec)
+        .sheet(isPresented: Binding(
+            get: { editingSourceUrl != nil },
+            set: { if !$0 { editingSourceUrl = nil } }
+        )) {
+            if let url = editingSourceUrl {
+                NavigationStack {
+                    BookSourceEditorView(sourceUrl: url) {
+                        Task { await reloadFirstPage() }
+                    }
+                }
             }
         }
         .sheet(isPresented: $showNewSourceEditor) {
             NavigationStack {
-                BookSourceEditorView(existingRecord: nil)
+                BookSourceEditorView(sourceUrl: nil) {
+                    Task { await reloadFirstPage() }
+                }
             }
         }
         .sheet(isPresented: Binding(
@@ -276,10 +227,87 @@ struct BookSourceListView: View {
         }
     }
 
+    // MARK: - 视图组件
+
+    private var importProgressBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                ProgressView().scaleEffect(0.8)
+                if importProgress.total > 0 {
+                    Text("后台导入书源中：\(importProgress.done) / \(importProgress.total)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                } else {
+                    Text("正在下载并解析书源数据…")
+                        .font(.caption.weight(.semibold))
+                }
+                Spacer()
+            }
+            if importProgress.total > 0 {
+                ProgressView(value: Double(importProgress.done), total: Double(max(importProgress.total, 1)))
+                    .tint(Color.accentColor)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .contentSurfaceCard(cornerRadius: 16, padding: 0)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+    }
+
+    private func sourceRow(_ item: BookSourceSummary) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(item.bookSourceName)
+                        .font(.headline)
+                        .lineLimit(1)
+                    if !item.bookSourceGroup.isEmpty {
+                        Text(item.bookSourceGroup)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Text(item.bookSourceUrl)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { editingSourceUrl = item.bookSourceUrl }
+
+            Spacer()
+
+            Toggle("启用 \(item.bookSourceName)", isOn: Binding(
+                get: { item.enabled },
+                set: { newValue in
+                    toggleSingle(url: item.bookSourceUrl, enabled: newValue)
+                }
+            ))
+            .labelsHidden()
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                deleteSingle(url: item.bookSourceUrl)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                editingSourceUrl = item.bookSourceUrl
+            } label: {
+                Label("编辑/调试", systemImage: "wrench.and.screwdriver")
+            }
+            .tint(.accentColor)
+        }
+    }
+
     private var groupBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(allGroups, id: \.self) { g in
+                ForEach(stats.groups, id: \.self) { g in
                     let isSel = selectedGroup == g
                     Button {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -310,52 +338,120 @@ struct BookSourceListView: View {
                 .padding(20)
                 .contentSurfaceCard(cornerRadius: 24, padding: 0)
 
-            Text("尚未导入书源")
+            Text(stats.totalCount == 0 ? "尚未导入书源" : "没有匹配的书源")
                 .font(.title2.weight(.bold))
-            Text("完全兼容安卓开源阅读 (Legado 3.0) 书源格式，支持网络订阅链接、剪贴板或本地 JSON 一键导入。")
+            Text("完全兼容安卓开源阅读 (Legado 3.0) 书源格式，支持大批量后台异步导入，千条书源依然流畅滚动。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 36)
 
-            HStack(spacing: 12) {
-                Button {
-                    showURLImport = true
-                } label: {
-                    Label("网络导入", systemImage: "link")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .liquidGlassCapsule(isSelected: true, variant: .regular)
-                }
-                .buttonStyle(.plain)
+            if stats.totalCount == 0 {
+                HStack(spacing: 12) {
+                    Button { showURLImport = true } label: {
+                        Label("网络导入", systemImage: "link")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule(isSelected: true, variant: .regular)
+                    }
+                    .buttonStyle(.plain)
 
-                Button {
-                    importFromClipboard()
-                } label: {
-                    Label("剪贴板导入", systemImage: "doc.on.clipboard")
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .liquidGlassCapsule(variant: .regular)
+                    Button { importFromClipboard() } label: {
+                        Label("剪贴板导入", systemImage: "doc.on.clipboard")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule(variant: .regular)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             Spacer()
         }
     }
 
-    // MARK: - 导入导出与批量校验
+    // MARK: - 后台异步查询与增量操作
+
+    private func makeActor() -> BookSourceStoreActor {
+        BookSourceStoreActor(modelContainer: modelContext.container)
+    }
+
+    private func scheduleDebouncedReload() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            await reloadFirstPage()
+        }
+    }
+
+    private func reloadFirstPage() async {
+        isLoadingList = true
+        let actor = makeActor()
+        let group = selectedGroup
+        let q = searchText
+        let res = await actor.fetchPage(group: group, query: q, offset: 0, limit: pageSize)
+        await MainActor.run {
+            self.items = res.items
+            self.totalMatched = res.totalMatched
+            self.stats = res.stats
+            self.isLoadingList = false
+        }
+    }
+
+    private func loadMore() async {
+        guard !isLoadingList, items.count < totalMatched else { return }
+        isLoadingList = true
+        let actor = makeActor()
+        let res = await actor.fetchPage(group: selectedGroup, query: searchText, offset: items.count, limit: pageSize)
+        await MainActor.run {
+            let existingIds = Set(self.items.map(\.id))
+            let fresh = res.items.filter { !existingIds.contains($0.id) }
+            self.items.append(contentsOf: fresh)
+            self.totalMatched = res.totalMatched
+            self.isLoadingList = false
+        }
+    }
+
+    private func toggleSingle(url: String, enabled: Bool) {
+        if let idx = items.firstIndex(where: { $0.bookSourceUrl == url }) {
+            items[idx].enabled = enabled
+            stats.enabledCount += enabled ? 1 : -1
+        }
+        let actor = makeActor()
+        Task.detached {
+            await actor.setEnabled(url: url, enabled: enabled)
+        }
+    }
+
+    private func deleteSingle(url: String) {
+        if let idx = items.firstIndex(where: { $0.bookSourceUrl == url }) {
+            let wasEnabled = items[idx].enabled
+            items.remove(at: idx)
+            totalMatched = max(0, totalMatched - 1)
+            stats.totalCount = max(0, stats.totalCount - 1)
+            if wasEnabled { stats.enabledCount = max(0, stats.enabledCount - 1) }
+        }
+        let actor = makeActor()
+        Task.detached {
+            await actor.deleteSource(url: url)
+        }
+    }
+
+    // MARK: - 后台异步批量导入
 
     private func importFromURL(_ urlStr: String) async {
         guard !urlStr.isEmpty else { return }
         isImporting = true
+        importProgress = (0, 0)
         defer { isImporting = false }
         do {
             let data = try await NetworkClient.shared.fetchData(urlString: urlStr)
-            let count = try saveSources(from: data)
-            alertMessage = "成功从网络导入 \(count) 个书源"
+            let count = try await runBackgroundImport(data: data)
+            await reloadFirstPage()
+            alertMessage = "成功导入 \(count) 个书源"
         } catch {
             alertMessage = "网络导入失败：\(error.localizedDescription)"
         }
@@ -371,62 +467,95 @@ struct BookSourceListView: View {
             return
         }
         guard let data = text.data(using: .utf8) else { return }
-        do {
-            let count = try saveSources(from: data)
-            alertMessage = "成功从剪贴板导入 \(count) 个书源"
-        } catch {
-            alertMessage = "解析失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func saveSources(from data: Data) throws -> Int {
-        let decoded = try LegadoBookSource.decodeSources(from: data)
-        let existingMap = Dictionary(uniqueKeysWithValues: records.map { ($0.bookSourceUrl, $0) })
-        for src in decoded {
-            if let existing = existingMap[src.bookSourceUrl] {
-                existing.update(from: src)
-            } else {
-                modelContext.insert(BookSourceRecord(from: src))
+        Task {
+            isImporting = true
+            importProgress = (0, 0)
+            defer { isImporting = false }
+            do {
+                let count = try await runBackgroundImport(data: data)
+                await reloadFirstPage()
+                alertMessage = "成功从剪贴板导入 \(count) 个书源"
+            } catch {
+                alertMessage = "解析失败：\(error.localizedDescription)"
             }
         }
-        try modelContext.save()
-        return decoded.count
     }
 
-    private func batchToggleEnabled(_ enabled: Bool) {
-        for rec in filteredRecords { rec.enabled = enabled }
-        try? modelContext.save()
-    }
-
-    private func deleteDisabledSources() {
-        let disabled = records.filter { !$0.enabled }
-        for rec in disabled { modelContext.delete(rec) }
-        try? modelContext.save()
-        alertMessage = "已清理 \(disabled.count) 个禁用书源"
-    }
-
-    private func exportAllSourcesToClipboard() {
-        let sources = filteredRecords.compactMap { $0.toLegadoSource() }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted]
-        if let data = try? encoder.encode(sources), let str = String(data: data, encoding: .utf8) {
-            UIPasteboard.general.string = str
-            alertMessage = "已复制 \(sources.count) 个书源 JSON 到剪贴板"
+    private func importFromFiles(_ urls: [URL]) async {
+        isImporting = true
+        importProgress = (0, 0)
+        defer { isImporting = false }
+        var totalImported = 0
+        var lastError: String?
+        for url in urls {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                totalImported += try await runBackgroundImport(data: data)
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        await reloadFirstPage()
+        if totalImported > 0 {
+            alertMessage = "成功导入 \(totalImported) 个书源"
+        } else if let lastError {
+            alertMessage = "导入失败：\(lastError)"
         }
     }
 
-    private func prepareExportFile() {
-        let sources = filteredRecords.compactMap { $0.toLegadoSource() }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted]
-        guard let data = try? encoder.encode(sources) else { return }
+    private func runBackgroundImport(data: Data) async throws -> Int {
+        let actor = makeActor()
+        return try await actor.importSources(from: data) { done, total in
+            Task { @MainActor in
+                self.importProgress = (done, total)
+            }
+        }
+    }
+
+    private func batchToggleEnabled(_ enabled: Bool) async {
+        let actor = makeActor()
+        let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
+        await actor.batchUpdate(urls: full.items.map(\.bookSourceUrl), enabled: enabled)
+        await reloadFirstPage()
+    }
+
+    private func batchAssignGroup(_ groupName: String) async {
+        let actor = makeActor()
+        let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
+        await actor.batchUpdate(urls: full.items.map(\.bookSourceUrl), groupName: groupName)
+        await reloadFirstPage()
+    }
+
+    private func deleteDisabledSources() async {
+        let actor = makeActor()
+        let removed = await actor.deleteDisabledSources()
+        await reloadFirstPage()
+        alertMessage = "已清理 \(removed) 个禁用书源"
+    }
+
+    private func exportToClipboard() async {
+        let actor = makeActor()
+        let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
+        if let data = await actor.exportJSONData(urls: full.items.map(\.bookSourceUrl)),
+           let str = String(data: data, encoding: .utf8) {
+            UIPasteboard.general.string = str
+            alertMessage = "已复制 \(full.items.count) 个书源 JSON 到剪贴板"
+        }
+    }
+
+    private func prepareExportFile() async {
+        let actor = makeActor()
+        let full = await actor.fetchPage(group: selectedGroup, query: searchText, offset: 0, limit: max(totalMatched, 10000))
+        guard let data = await actor.exportJSONData(urls: full.items.map(\.bookSourceUrl)) else { return }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("bookSource.json")
         try? data.write(to: tmp)
         exportFileURL = tmp
     }
 
-    private func checkSourcesHealth() async {
-        let targets = filteredRecords
+    private func checkCurrentSourcesHealth() async {
+        let targets = items
         guard !targets.isEmpty else { return }
         isCheckingSources = true
         defer {
@@ -434,38 +563,36 @@ struct BookSourceListView: View {
             checkProgressText = ""
         }
 
+        let actor = makeActor()
         var validCount = 0
         var invalidCount = 0
-        for (idx, rec) in targets.enumerated() {
-            checkProgressText = "正在校验 (\(idx + 1)/\(targets.count)) \(rec.bookSourceName)"
-            guard let src = rec.toLegadoSource() else { continue }
+
+        for (idx, summary) in targets.enumerated() {
+            checkProgressText = "正在校验 (\(idx + 1)/\(targets.count)) \(summary.bookSourceName)"
+            guard let src = await actor.fetchFullSource(url: summary.bookSourceUrl) else { continue }
             let testKey = src.ruleSearch?.checkKeyWord?.isEmpty == false ? src.ruleSearch!.checkKeyWord! : "我的"
             do {
                 let res = try await WebBookService.shared.searchSingleSource(keyword: testKey, source: src, page: 1)
                 if res.isEmpty {
-                    rec.enabled = false
-                    if !rec.bookSourceGroup.contains("失效") {
-                        rec.bookSourceGroup = rec.bookSourceGroup.isEmpty ? "失效" : "\(rec.bookSourceGroup),失效"
-                    }
+                    let newGroup = summary.bookSourceGroup.contains("失效") ? summary.bookSourceGroup : (summary.bookSourceGroup.isEmpty ? "失效" : "\(summary.bookSourceGroup),失效")
+                    await actor.batchUpdate(urls: [summary.bookSourceUrl], enabled: false, groupName: newGroup)
                     invalidCount += 1
                 } else {
-                    rec.enabled = true
+                    await actor.setEnabled(url: summary.bookSourceUrl, enabled: true)
                     validCount += 1
                 }
             } catch {
-                rec.enabled = false
-                if !rec.bookSourceGroup.contains("失效") {
-                    rec.bookSourceGroup = rec.bookSourceGroup.isEmpty ? "失效" : "\(rec.bookSourceGroup),失效"
-                }
+                let newGroup = summary.bookSourceGroup.contains("失效") ? summary.bookSourceGroup : (summary.bookSourceGroup.isEmpty ? "失效" : "\(summary.bookSourceGroup),失效")
+                await actor.batchUpdate(urls: [summary.bookSourceUrl], enabled: false, groupName: newGroup)
                 invalidCount += 1
             }
         }
-        try? modelContext.save()
-        alertMessage = "校验完成：有效 \(validCount) 个，已自动禁用失效源 \(invalidCount) 个"
+        await reloadFirstPage()
+        alertMessage = "校验完成（当前页 \(targets.count) 个）：有效 \(validCount) 个，已禁用失效源 \(invalidCount) 个"
     }
 }
 
-/// 系统原生分享表单桥接（用于导出 bookSource.json 与本地备份 ZIP）
+/// 系统原生分享表单桥接
 struct ShareSheetView: UIViewControllerRepresentable {
     let activityItems: [Any]
 

@@ -3,15 +3,16 @@ import SwiftData
 import AVFoundation
 import UniformTypeIdentifiers
 
-/// 「我的」与设置中心（遵循 Apple HIG 原生 insetGrouped 列表，含 WebDAV + 本地 ZIP 备份恢复 + 开源协议与致谢）
+/// 「我的」与个性化设置中心（顶部醒目提供「阅读排版与个性化」入口，零主线程全量书源查询）
 struct SettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query private var books: [Book]
-    @Query private var sources: [BookSourceRecord]
     @Query private var replaceRules: [ReplaceRuleRecord]
     @Query(sort: \BookmarkRecord.createdAt, order: .reverse) private var bookmarks: [BookmarkRecord]
 
     @State private var settings = AppSettings.shared
+    @State private var enabledSourceCount: Int = 0
+    @State private var totalSourceCount: Int = 0
     @State private var alertMessage: String? = nil
     @State private var exportBackupURL: URL? = nil
     @State private var showRestoreFilePicker: Bool = false
@@ -23,11 +24,43 @@ struct SettingsView: View {
                 HStack(spacing: 0) {
                     statColumn(value: "\(books.count)", label: "书架藏书")
                     Divider().frame(height: 36)
-                    statColumn(value: "\(sources.filter(\.enabled).count)", label: "启用书源")
+                    statColumn(value: "\(enabledSourceCount)/\(totalSourceCount)", label: "启用书源")
                     Divider().frame(height: 36)
                     statColumn(value: "\(bookmarks.count)", label: "阅读书签")
                 }
                 .padding(.vertical, 6)
+            }
+
+            // 醒目置顶入口：阅读排版与个性化（直接对齐 Apple Books 主题 + 安卓开源阅读 ReadBookConfig）
+            Section("个性化与排版") {
+                NavigationLink {
+                    ReaderSettingsSheet(isStandalone: true)
+                } label: {
+                    HStack(spacing: 14) {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(settings.activeTheme.backgroundColor)
+                            .frame(width: 42, height: 42)
+                            .overlay {
+                                Text("Aa")
+                                    .font(.system(size: 16, weight: .bold, design: .serif))
+                                    .foregroundStyle(settings.activeTheme.textColor)
+                            }
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.8)
+                            }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("阅读排版与个性化")
+                                .font(.headline)
+                            Text("\(settings.activeTheme.name) · \(settings.fontFamily.rawValue) \(Int(settings.fontSize))pt · \(settings.pageTurnMode.displayName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
             }
 
             // 阅读与数据管理
@@ -48,7 +81,7 @@ struct SettingsView: View {
             }
 
             // 备份与同步（WebDAV + 本地 ZIP）
-            Section("备份与同步（兼容安卓阅读 3.0 备份包）") {
+            Section("备份与同步（兼容安卓开源阅读 3.0 备份包）") {
                 NavigationLink {
                     WebDAVSettingsView()
                 } label: {
@@ -61,15 +94,11 @@ struct SettingsView: View {
                     }
                 }
 
-                Button {
-                    exportLocalBackup()
-                } label: {
+                Button { exportLocalBackup() } label: {
                     Label("导出本地备份 (.zip)", systemImage: "square.and.arrow.up")
                 }
 
-                Button {
-                    showRestoreFilePicker = true
-                } label: {
+                Button { showRestoreFilePicker = true } label: {
                     Label("从本地备份恢复 (.zip)", systemImage: "arrow.down.doc")
                 }
             }
@@ -94,9 +123,7 @@ struct SettingsView: View {
 
             // 缓存与存储
             Section("存储管理") {
-                Button(role: .destructive) {
-                    clearAllChapterCache()
-                } label: {
+                Button(role: .destructive) { clearAllChapterCache() } label: {
                     Label("清理在线章节缓存", systemImage: "trash")
                 }
             }
@@ -111,7 +138,7 @@ struct SettingsView: View {
                 HStack {
                     Text("版本")
                     Spacer()
-                    Text("1.0.0 (iOS 原生版)")
+                    Text("1.0.0 (SwiftUI 原生版)")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -119,6 +146,12 @@ struct SettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.large)
+        .task {
+            let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+            let res = await actor.fetchPage(group: "全部", query: "", offset: 0, limit: 1)
+            enabledSourceCount = res.stats.enabledCount
+            totalSourceCount = res.stats.totalCount
+        }
         .sheet(isPresented: Binding(
             get: { exportBackupURL != nil },
             set: { if !$0 { exportBackupURL = nil } }
@@ -152,7 +185,7 @@ struct SettingsView: View {
     private func statColumn(value: String, label: String) -> some View {
         VStack(spacing: 4) {
             Text(value)
-                .font(.title2.weight(.bold).monospacedDigit())
+                .font(.title3.weight(.bold).monospacedDigit())
                 .foregroundStyle(.primary)
             Text(label)
                 .font(.caption)
@@ -182,7 +215,7 @@ struct SettingsView: View {
     }
 }
 
-/// 开源协议、上游版权与免责声明页（遵守 GPL-3.0 与第三方 MIT 协议要求）
+/// 开源协议、上游版权与免责声明页（以安卓开源阅读 Legado 原项目为核心参考，完整保留 GPL-3.0 协议）
 struct OpenSourceLicenseView: View {
     var body: some View {
         List {
@@ -190,23 +223,23 @@ struct OpenSourceLicenseView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GNU General Public License v3.0 (GPL-3.0)")
                         .font(.headline)
-                    Text("本应用作为 ximing522/reader 的 iOS 原生分支实现，完整保留原仓库根目录下 LICENSE（GPL-3.0）及上游版权声明，并标注所作全部修改。")
+                    Text("本应用基于 Swift / SwiftUI / SwiftData 原生重写，托管于 ximing522/reader 的 ios-native 分支，完整保留仓库根目录 LICENSE（GPL-3.0）及上游版权声明，并在 ios/NOTICE.md 中详细标注了来源与全部修改。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 4)
             }
 
-            Section("上游来源与版权归属") {
+            Section("核心参考开源项目与版权归属") {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Legado（开源阅读 3.0）").font(.subheadline.weight(.semibold))
+                    Text("Legado（安卓开源阅读 3.0 原版源码）").font(.subheadline.weight(.semibold))
                     Text("github.com/gedoor/legado · GPL-3.0")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("参考其书源 JSON 规范、规则解析语义、TXT 分章正则与 WebDAV 备份格式。")
+                    Text("功能对齐、书源 JSON 规范、规则解析引擎（AnalyzeRule/AnalyzeUrl/RuleAnalyzer）、排版个性化配置（ReadBookConfig）、TXT 分章正则、替换净化与 WebDAV 备份格式均以安卓原版 Legado 为基准参考。")
                         .font(.caption2).foregroundStyle(.tertiary)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Reader（阅读3服务器版）").font(.subheadline.weight(.semibold))
+                    Text("Reader（所在仓库上游基线）").font(.subheadline.weight(.semibold))
                     Text("github.com/hectorqin/reader · Copyright (C) 2022 hectorqin · GPL-3.0")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -245,7 +278,7 @@ struct WebDAVSettingsView: View {
 
     var body: some View {
         Form {
-            Section("WebDAV 服务器配置（兼容坚果云 / Alist / 阅读3）") {
+            Section("WebDAV 服务器配置（兼容坚果云 / Alist / 安卓开源阅读）") {
                 TextField("服务器地址", text: $settings.webdavURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -272,9 +305,7 @@ struct WebDAVSettingsView: View {
             if !backups.isEmpty {
                 Section("云端备份（点击恢复）") {
                     ForEach(backups) { item in
-                        Button {
-                            Task { await restoreBackup(item) }
-                        } label: {
+                        Button { Task { await restoreBackup(item) } } label: {
                             HStack {
                                 Image(systemName: "doc.zipper").foregroundStyle(Color.accentColor)
                                 Text(item.name).font(.subheadline).foregroundStyle(.primary)

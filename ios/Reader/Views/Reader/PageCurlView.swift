@@ -1,13 +1,15 @@
 import SwiftUI
 import UIKit
 
-/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`）
+/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`，完整响应上下左右页边距与排版配置签名）
 struct ReaderPageViewController: UIViewControllerRepresentable {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
     let transitionStyle: UIPageViewController.TransitionStyle
     let theme: ReaderTheme
     let horizontalMargin: CGFloat
+    let verticalMargin: CGFloat
+    let layoutSignature: String
     let bookName: String
     let chapterProgressText: String
 
@@ -47,7 +49,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         if let currentVC = pvc.viewControllers?.first as? SinglePageContentViewController {
             let needsReload = currentVC.pageIndex != safeIndex
                 || currentVC.totalPages != pages.count
-                || currentVC.themeId != theme.id
+                || currentVC.layoutSignature != layoutSignature
                 || currentVC.chapterTitle != (pages.indices.contains(safeIndex) ? pages[safeIndex].chapterTitle : "")
                 || currentVC.textLength != (pages.indices.contains(safeIndex) ? pages[safeIndex].attributedText.length : 0)
 
@@ -74,6 +76,8 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
                 page: page,
                 theme: parent.theme,
                 horizontalMargin: parent.horizontalMargin,
+                verticalMargin: parent.verticalMargin,
+                layoutSignature: parent.layoutSignature,
                 bookName: parent.bookName,
                 chapterProgressText: parent.chapterProgressText
             )
@@ -84,9 +88,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             if vc.pageIndex > 0 {
                 return self.viewController(at: vc.pageIndex - 1)
             }
-            DispatchQueue.main.async {
-                self.parent.onReachPreviousChapter()
-            }
+            DispatchQueue.main.async { self.parent.onReachPreviousChapter() }
             return nil
         }
 
@@ -95,9 +97,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             if vc.pageIndex + 1 < parent.pages.count {
                 return self.viewController(at: vc.pageIndex + 1)
             }
-            DispatchQueue.main.async {
-                self.parent.onReachNextChapter()
-            }
+            DispatchQueue.main.async { self.parent.onReachNextChapter() }
             return nil
         }
 
@@ -108,9 +108,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             transitionCompleted completed: Bool
         ) {
             guard completed, let vc = pageViewController.viewControllers?.first as? SinglePageContentViewController else { return }
-            DispatchQueue.main.async {
-                self.parent.currentPageIndex = vc.pageIndex
-            }
+            DispatchQueue.main.async { self.parent.currentPageIndex = vc.pageIndex }
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
@@ -118,17 +116,11 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             let loc = gesture.location(in: view)
             let width = view.bounds.width
             if loc.x < width * 0.30 {
-                if parent.currentPageIndex > 0 {
-                    parent.currentPageIndex -= 1
-                } else {
-                    parent.onReachPreviousChapter()
-                }
+                if parent.currentPageIndex > 0 { parent.currentPageIndex -= 1 }
+                else { parent.onReachPreviousChapter() }
             } else if loc.x > width * 0.70 {
-                if parent.currentPageIndex + 1 < parent.pages.count {
-                    parent.currentPageIndex += 1
-                } else {
-                    parent.onReachNextChapter()
-                }
+                if parent.currentPageIndex + 1 < parent.pages.count { parent.currentPageIndex += 1 }
+                else { parent.onReachNextChapter() }
             } else {
                 parent.onTapCenter()
             }
@@ -142,6 +134,7 @@ struct CoverPageTurnView: View {
     @Binding var currentPageIndex: Int
     let theme: ReaderTheme
     let horizontalMargin: CGFloat
+    let verticalMargin: CGFloat
     let bookName: String
     let chapterProgressText: String
 
@@ -155,19 +148,16 @@ struct CoverPageTurnView: View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
             ZStack {
-                // 底层下一页（左滑露出）
                 if dragOffset < 0, pages.indices.contains(currentPageIndex + 1) {
                     pageBody(pages[currentPageIndex + 1])
                 }
 
-                // 当前页
                 if pages.indices.contains(currentPageIndex) {
                     pageBody(pages[currentPageIndex])
                         .offset(x: dragOffset < 0 ? dragOffset : 0)
                         .shadow(color: .black.opacity(dragOffset < 0 ? 0.24 : 0), radius: 12, x: 4, y: 0)
                 }
 
-                // 顶层上一页（右滑覆盖滑入）
                 if dragOffset > 0, pages.indices.contains(currentPageIndex - 1) {
                     pageBody(pages[currentPageIndex - 1])
                         .offset(x: -width + dragOffset)
@@ -177,39 +167,25 @@ struct CoverPageTurnView: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 12)
-                    .onChanged { value in
-                        dragOffset = value.translation.width
-                    }
+                    .onChanged { value in dragOffset = value.translation.width }
                     .onEnded { value in
                         let threshold = width * 0.22
                         if value.translation.width < -threshold {
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                dragOffset = -width
-                            }
+                            withAnimation(.easeOut(duration: 0.22)) { dragOffset = -width }
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                                 dragOffset = 0
-                                if currentPageIndex + 1 < pages.count {
-                                    currentPageIndex += 1
-                                } else {
-                                    onReachNextChapter()
-                                }
+                                if currentPageIndex + 1 < pages.count { currentPageIndex += 1 }
+                                else { onReachNextChapter() }
                             }
                         } else if value.translation.width > threshold {
-                            withAnimation(.easeOut(duration: 0.22)) {
-                                dragOffset = width
-                            }
+                            withAnimation(.easeOut(duration: 0.22)) { dragOffset = width }
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
                                 dragOffset = 0
-                                if currentPageIndex > 0 {
-                                    currentPageIndex -= 1
-                                } else {
-                                    onReachPreviousChapter()
-                                }
+                                if currentPageIndex > 0 { currentPageIndex -= 1 }
+                                else { onReachPreviousChapter() }
                             }
                         } else {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                dragOffset = 0
-                            }
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { dragOffset = 0 }
                         }
                     }
             )
@@ -231,10 +207,10 @@ struct CoverPageTurnView: View {
         VStack(alignment: .leading, spacing: 0) {
             Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
                 .font(.caption)
-                .foregroundStyle(theme.secondaryTextColor.opacity(0.78))
+                .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
                 .lineLimit(1)
-                .padding(.top, 6)
-                .padding(.bottom, 10)
+                .padding(.top, max(6, verticalMargin * 0.5))
+                .padding(.bottom, max(10, verticalMargin * 0.75))
 
             AttributedTextLabel(attributedString: page.attributedText)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -245,9 +221,9 @@ struct CoverPageTurnView: View {
                 Text("\(page.pageIndex + 1) / \(page.totalPages)")
             }
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(theme.secondaryTextColor.opacity(0.78))
-            .padding(.top, 8)
-            .padding(.bottom, 6)
+            .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
+            .padding(.top, max(8, verticalMargin * 0.6))
+            .padding(.bottom, max(6, verticalMargin * 0.5))
         }
         .padding(.horizontal, horizontalMargin)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -274,29 +250,39 @@ private struct AttributedTextLabel: UIViewRepresentable {
     }
 }
 
-/// 单页渲染控制器（顶部章节小标题 + 中部精准排版正文 + 底部页码与阅读进度）
+/// 单页渲染控制器（Apple Books 精致纸感眉题、上下左右页边距、底部页码与进度）
 final class SinglePageContentViewController: UIViewController {
     let pageIndex: Int
     let totalPages: Int
-    let themeId: String
+    let layoutSignature: String
     let chapterTitle: String
     let textLength: Int
 
     private let page: ReaderPage
     private let theme: ReaderTheme
     private let horizontalMargin: CGFloat
+    private let verticalMargin: CGFloat
     private let bookName: String
     private let chapterProgressText: String
 
-    init(page: ReaderPage, theme: ReaderTheme, horizontalMargin: CGFloat, bookName: String, chapterProgressText: String) {
+    init(
+        page: ReaderPage,
+        theme: ReaderTheme,
+        horizontalMargin: CGFloat,
+        verticalMargin: CGFloat,
+        layoutSignature: String,
+        bookName: String,
+        chapterProgressText: String
+    ) {
         self.page = page
         self.pageIndex = page.pageIndex
         self.totalPages = page.totalPages
-        self.themeId = theme.id
+        self.layoutSignature = layoutSignature
         self.chapterTitle = page.chapterTitle
         self.textLength = page.attributedText.length
         self.theme = theme
         self.horizontalMargin = horizontalMargin
+        self.verticalMargin = verticalMargin
         self.bookName = bookName
         self.chapterProgressText = chapterProgressText
         super.init(nibName: nil, bundle: nil)
@@ -309,7 +295,7 @@ final class SinglePageContentViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = theme.uiBackgroundColor
 
-        let secondaryColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.75)
+        let secondaryColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.72)
 
         let headerLabel = UILabel()
         headerLabel.text = page.pageIndex == 0 ? bookName : page.chapterTitle
@@ -345,21 +331,25 @@ final class SinglePageContentViewController: UIViewController {
         view.addSubview(footerRight)
 
         let safe = view.safeAreaLayoutGuide
+        let topPad = max(6, verticalMargin * 0.5)
+        let bodyTopPad = max(10, verticalMargin * 0.75)
+        let bottomPad = max(6, verticalMargin * 0.5)
+
         NSLayoutConstraint.activate([
-            headerLabel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 6),
+            headerLabel.topAnchor.constraint(equalTo: safe.topAnchor, constant: topPad),
             headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalMargin),
             headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalMargin),
 
-            textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 12),
+            textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: bodyTopPad),
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalMargin),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalMargin),
-            textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -10),
+            textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -bodyTopPad),
 
             footerLeft.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalMargin),
-            footerLeft.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -6),
+            footerLeft.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad),
 
             footerRight.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalMargin),
-            footerRight.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -6)
+            footerRight.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad)
         ])
     }
 }

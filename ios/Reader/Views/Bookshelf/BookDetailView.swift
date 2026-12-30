@@ -5,12 +5,12 @@ import SwiftData
 struct BookDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
-    @Query private var sourceRecords: [BookSourceRecord]
     @Query private var allBooks: [Book]
 
     let book: Book
     var onStartReading: (() -> Void)? = nil
 
+    @State private var bookSource: LegadoBookSource? = nil
     @State private var chapters: [BookChapter] = []
     @State private var isLoadingInfo: Bool = false
     @State private var statusMessage: String? = nil
@@ -22,10 +22,6 @@ struct BookDetailView: View {
 
     private var isInBookshelf: Bool {
         allBooks.contains { $0.bookUrl == book.bookUrl }
-    }
-
-    private var bookSource: LegadoBookSource? {
-        sourceRecords.first(where: { $0.bookSourceUrl == book.origin })?.toLegadoSource()
     }
 
     var body: some View {
@@ -52,6 +48,10 @@ struct BookDetailView: View {
             }
         }
         .task {
+            if !book.isLocal {
+                let actor = BookSourceStoreActor(modelContainer: modelContext.container)
+                bookSource = await actor.fetchFullSource(url: book.origin)
+            }
             loadLocalChapters()
             if !book.isLocal && chapters.isEmpty {
                 await refreshBookInfoAndToc()

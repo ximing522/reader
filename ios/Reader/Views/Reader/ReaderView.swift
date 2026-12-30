@@ -42,6 +42,8 @@ struct ReaderView: View {
     @State private var errorMessage: String? = nil
     @State private var showHUD: Bool = false
     @State private var isScrubbingChapter: Bool = false
+    @State private var scrubbingChapterIndex: Int? = nil
+    @State private var scrubStartedAt: Date = .distantPast
 
     @State private var isAutoPaging: Bool = false
     @State private var autoPageTask: Task<Void, Never>? = nil
@@ -119,6 +121,8 @@ struct ReaderView: View {
                         }
                     } else {
                         readerCanvas(theme: theme, size: canvasSize)
+                            // 呼出菜单 HUD 时彻底屏蔽底层翻页点击与拖拽热区，杜绝控件区与翻页区重叠误触
+                            .allowsHitTesting(!showHUD)
                     }
                 }
                 .frame(width: canvasSize.width, height: canvasSize.height)
@@ -158,7 +162,7 @@ struct ReaderView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .liquidGlassCapsule(variant: .regular)
-                    .padding(.bottom, showHUD ? 164 : 32)
+                    .padding(.bottom, showHUD ? 228 : 34)
                 }
                 .allowsHitTesting(false)
                 .transition(.opacity)
@@ -177,7 +181,7 @@ struct ReaderView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 9)
                     .liquidGlassCapsule(variant: .regular)
-                    .padding(.bottom, showHUD ? 160 : 26)
+                    .padding(.bottom, showHUD ? 224 : 30)
                 }
             }
 
@@ -186,7 +190,7 @@ struct ReaderView: View {
                     Spacer()
                     ttsFloatingBar
                         .padding(.horizontal, 16)
-                        .padding(.bottom, showHUD ? 160 : 24)
+                        .padding(.bottom, showHUD ? 224 : 28)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -201,23 +205,36 @@ struct ReaderView: View {
                         .padding(.top, 64)
                     Spacer()
                 }
+                .allowsHitTesting(false)
                 .transition(.opacity)
             }
 
             if showHUD {
-                VStack {
-                    topGlassHUD
-                    Spacer()
-                    if isScrubbingChapter, let previewChap = currentChapter {
-                        Text(previewChap.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .liquidGlassCapsule(variant: .regular)
-                            .padding(.bottom, 8)
+                ZStack {
+                    // HUD 弹出时铺设全屏透明拦截层：点击空白阅读区仅收起菜单，绝不穿透到底层触发翻页
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !isScrubbingChapter else { return }
+                            withAnimation(.easeInOut(duration: 0.20)) {
+                                showHUD = false
+                            }
+                        }
+
+                    VStack(spacing: 0) {
+                        topGlassHUD
+                        Spacer(minLength: 24)
+                        if isScrubbingChapter,
+                           let targetIdx = scrubbingChapterIndex,
+                           chapters.indices.contains(targetIdx) {
+                            scrubPreviewBanner(index: targetIdx, chapter: chapters[targetIdx])
+                                .padding(.horizontal, 20)
+                                .padding(.bottom, 14)
+                                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        }
+                        bottomGlassHUD
                     }
-                    bottomGlassHUD
                 }
                 .transition(.opacity)
             }
@@ -487,9 +504,10 @@ struct ReaderView: View {
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.headline)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 38, height: 38)
                     .liquidGlassCapsule(variant: .regular)
             }
+            .contentShape(Rectangle())
             .accessibilityLabel("返回书架")
 
             VStack(alignment: .leading, spacing: 2) {
@@ -507,27 +525,30 @@ struct ReaderView: View {
             Button { showBookSearch = true } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.subheadline)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 38, height: 38)
                     .liquidGlassCapsule(variant: .regular)
             }
+            .contentShape(Rectangle())
             .accessibilityLabel("全文搜索")
 
             if !book.isLocal {
                 Button { showChangeSource = true } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.subheadline.weight(.semibold))
-                        .frame(width: 34, height: 34)
+                        .frame(width: 38, height: 38)
                         .liquidGlassCapsule(variant: .regular)
                 }
+                .contentShape(Rectangle())
                 .accessibilityLabel("切换书源")
             }
 
             Button { showAddBookmarkAlert = true } label: {
                 Image(systemName: "bookmark.fill")
                     .font(.subheadline)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 38, height: 38)
                     .liquidGlassCapsule(variant: .regular)
             }
+            .contentShape(Rectangle())
             .accessibilityLabel("添加书签")
 
             Menu {
@@ -566,53 +587,158 @@ struct ReaderView: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
-                    .frame(width: 34, height: 34)
+                    .frame(width: 38, height: 38)
                     .liquidGlassCapsule(variant: .regular)
             }
+            .contentShape(Rectangle())
             .accessibilityLabel("更多阅读操作")
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .liquidGlassSurface(variant: .regular, cornerRadius: 26, padding: 0)
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
+        .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .onTapGesture {}
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    /// 拖动章节进度滑杆时的独立悬浮预览卡片（拖动仅预览不跳转，松手才真正切换章节）
+    private func scrubPreviewBanner(index: Int, chapter: ChapterSummary) -> some View {
+        let total = max(chapters.count, 1)
+        let pct = Double(index + 1) / Double(total) * 100.0
+        return VStack(spacing: 4) {
+            Text(chapter.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            HStack(spacing: 8) {
+                Text("第 \(index + 1) / \(total) 章 · \(String(format: "%.1f%%", pct))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text(index == displayedChapterIndex ? "当前章节" : "松手跳转")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(index == displayedChapterIndex ? Color.secondary : Color.accentColor)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 11)
+        .liquidGlassSurface(variant: .regular, cornerRadius: 20, padding: 0)
+        .allowsHitTesting(false)
     }
 
     private var bottomGlassHUD: some View {
-        VStack(spacing: 14) {
-            HStack(spacing: 12) {
-                Button("上一章") { goPreviousChapter() }
-                    .font(.caption.weight(.medium))
-                    .disabled(currentChapterIndex <= 0)
-
-                Slider(
-                    value: Binding(
-                        get: { Double(currentChapterIndex) },
-                        set: { newVal in
-                            let idx = Int(newVal)
-                            if idx != currentChapterIndex { currentChapterIndex = idx }
-                        }
-                    ),
-                    in: 0...Double(max(chapters.count - 1, 1)),
-                    step: 1
-                ) { editing in
-                    isScrubbingChapter = editing
-                    if !editing {
-                        requestChapterLoad(at: currentChapterIndex)
-                    }
+        let activeSliderIndex = scrubbingChapterIndex ?? displayedChapterIndex
+        return VStack(spacing: 18) {
+            // 第一区：章节进度滑杆 + 独立 44pt 胶囊上一章/下一章（与滑杆轨道拉足 14pt 横向间隔防误触）
+            VStack(spacing: 8) {
+                HStack {
+                    Text(chapters.indices.contains(activeSliderIndex) ? chapters[activeSliderIndex].title : (currentChapter?.title ?? ""))
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text("\(activeSliderIndex + 1) / \(max(chapters.count, 1))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
+                .padding(.horizontal, 4)
 
-                Button("下一章") { goNextChapter() }
-                    .font(.caption.weight(.medium))
-                    .disabled(currentChapterIndex + 1 >= chapters.count)
+                HStack(spacing: 14) {
+                    Button {
+                        goPreviousChapter()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "chevron.left")
+                                .font(.caption2.weight(.bold))
+                            Text("上一章")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(Color(.tertiarySystemFill).opacity(0.65), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(displayedChapterIndex <= 0 || isScrubbingChapter)
+                    .opacity(displayedChapterIndex <= 0 ? 0.42 : 1.0)
+                    .accessibilityLabel("上一章")
+
+                    Slider(
+                        value: Binding(
+                            get: { Double(scrubbingChapterIndex ?? displayedChapterIndex) },
+                            set: { newVal in
+                                let clamped = min(max(Int(round(newVal)), 0), max(chapters.count - 1, 0))
+                                if isScrubbingChapter {
+                                    scrubbingChapterIndex = clamped
+                                } else {
+                                    // 防单点轨道误触：非主动拖动时先进入预览态，待 editing 结束且目标变化再校验
+                                    scrubbingChapterIndex = clamped
+                                }
+                            }
+                        ),
+                        in: 0...Double(max(chapters.count - 1, 1)),
+                        step: 1
+                    ) { editing in
+                        if editing {
+                            scrubStartedAt = Date()
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                isScrubbingChapter = true
+                                if scrubbingChapterIndex == nil {
+                                    scrubbingChapterIndex = displayedChapterIndex
+                                }
+                            }
+                        } else {
+                            let target = scrubbingChapterIndex ?? displayedChapterIndex
+                            let dragDuration = Date().timeIntervalSince(scrubStartedAt)
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                isScrubbingChapter = false
+                                scrubbingChapterIndex = nil
+                            }
+                            if target != displayedChapterIndex {
+                                // 防误触轨道轻点：极短时间(<80ms)跨大段(>3章)视为误碰轨道，要求按住拖动跳转
+                                if dragDuration < 0.08 && abs(target - displayedChapterIndex) > 3 {
+                                    showToast("防误触：请按住进度滑块拖动以跳转章节")
+                                } else {
+                                    requestChapterLoad(at: target)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .accessibilityLabel("章节进度滑杆")
+
+                    Button {
+                        goNextChapter()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("下一章")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(Color(.tertiarySystemFill).opacity(0.65), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(displayedChapterIndex + 1 >= chapters.count || isScrubbingChapter)
+                    .opacity(displayedChapterIndex + 1 >= chapters.count ? 0.42 : 1.0)
+                    .accessibilityLabel("下一章")
+                }
             }
 
-            HStack {
+            Divider()
+                .opacity(0.45)
+
+            // 第二区：四大主控按钮（独立 54pt 高热区 + 10pt 横向间距 + 清晰独立圆角底衬，彻底隔离滑杆与屏幕底部）
+            HStack(spacing: 10) {
                 hudActionButton(icon: "list.bullet", label: "目录") { showChapterList = true }
                 hudActionButton(
                     icon: tts.isSpeaking ? "stop.circle.fill" : "headphones",
-                    label: tts.isSpeaking ? "停止听书" : "听书"
+                    label: tts.isSpeaking ? "停止听书" : "听书",
+                    isActive: tts.isSpeaking
                 ) { toggleTTS() }
                 hudActionButton(
                     icon: activeResolvedTheme.isDark ? "sun.max.fill" : "moon.fill",
@@ -623,30 +749,47 @@ struct ReaderView: View {
                 Button {
                     showSettingsSheet = true
                 } label: {
-                    VStack(spacing: 4) {
+                    VStack(spacing: 5) {
                         Text("Aa")
-                            .font(.system(size: 18, weight: .bold, design: .serif))
+                            .font(.system(size: 19, weight: .bold, design: .serif))
+                            .frame(height: 22)
                         Text("主题与排版")
                             .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 54)
+                    .background(Color(.tertiarySystemFill).opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("主题与排版设置")
             }
         }
         .foregroundStyle(.primary)
-        .liquidGlassSurface(variant: .regular, cornerRadius: 26, padding: 16)
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+        .liquidGlassSurface(variant: .regular, cornerRadius: 28, padding: 18)
+        .contentShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .onTapGesture {}
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
     }
 
-    private func hudActionButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
+    private func hudActionButton(icon: String, label: String, isActive: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 18, weight: .medium))
-                Text(label).font(.caption2)
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(height: 22)
+                Text(label)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity)
+            .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+            .frame(maxWidth: .infinity, minHeight: 54)
+            .background(
+                (isActive ? Color.accentColor.opacity(0.14) : Color(.tertiarySystemFill).opacity(0.45)),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

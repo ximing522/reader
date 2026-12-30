@@ -147,22 +147,32 @@ extension SelectableReaderTextView: UITextViewDelegate {
     }
 }
 
+/// 轻量翻页交互状态追踪器（非 @Observable，读写不触发 SwiftUI 重绘，用于让后台预加载避开翻页动画与手势帧）
+@MainActor
+final class ReaderTransitionTracker {
+    var isActive: Bool = false
+}
+
 /// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`）
-/// 仅在边界完成有效拖拽或点击翻页区时切章，杜绝 UIKit 预取串章，支持长按选字查词划线与听读同步高亮。
+/// 将相邻章首末页纳入同一连续页流：已预加载边界由 UIKit 一次手势无缝翻过，绝不回弹叠加二次动画；
+/// 配合预热控制器池提前在空闲期完成布局、严格手势互斥与禁用 UIKit 隐形点击冲突，彻底消除跨章卡顿、重影闪烁与页码跳动。
 struct ReaderPageViewController: UIViewControllerRepresentable {
     let chapterIndex: Int
-    let pages: [ReaderPage]
+    let pageStream: ReaderContinuousPageStream
     @Binding var currentPageIndex: Int
+    let canGoPreviousChapter: Bool
+    let canGoNextChapter: Bool
     let transitionStyle: UIPageViewController.TransitionStyle
     let theme: ReaderTheme
     let chrome: ReaderPageChromeConfig
     let layoutSignature: String
     let bookName: String
-    let chapterProgressText: String
     let activeTTSParagraph: String?
     let isInteractionEnabled: Bool
+    let transitionTracker: ReaderTransitionTracker
 
     let onTapCenter: () -> Void
+    let onCommitAdjacentChapter: (_ chapterIndex: Int, _ pageIndex: Int) -> Void
     let onReachPreviousChapter: () -> Void
     let onReachNextChapter: () -> Void
     let onHighlightSelection: (String) -> Void
@@ -186,20 +196,42 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         tap.delegate = context.coordinator
         pvc.view.addGestureRecognizer(tap)
 
+        // 兜底边界滑动手势：仅在相邻章尚未预加载完成且 pageStream 对应方向无页时才允许开始，绝不与正常页流冲突
         let edgePan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleEdgePan(_:)))
         edgePan.cancelsTouchesInView = false
         edgePan.delegate = context.coordinator
         pvc.view.addGestureRecognizer(edgePan)
 
+        // 严格手势互斥：
+        // 1) 禁用 .pageCurl 内置 UITapGestureRecognizer，杜绝与自定义热区点击同时触发两次翻页
+        // 2) 点击必须等待所有滑动手势失败；原生翻页拖拽在未预加载边界让位于 edgePan，杜绝原生橡皮筋回弹+二次切章动画叠加
+        tap.require(toFail: edgePan)
+        for gr in pvc.gestureRecognizers {
+            if gr is UITapGestureRecognizer {
+                gr.isEnabled = false
+            } else if let pan = gr as? UIPanGestureRecognizer {
+                tap.require(toFail: pan)
+                pan.require(toFail: edgePan)
+            }
+        }
         context.coordinator.pageViewController = pvc
         context.coordinator.tapGesture = tap
         context.coordinator.edgePanGesture = edgePan
+        context.coordinator.ensureScrollPanDependency(in: pvc)
         applyInteractionState(to: pvc, coordinator: context.coordinator, enabled: isInteractionEnabled)
 
-        if let initialVC = context.coordinator.viewController(at: currentPageIndex) {
+        let initialLocation = ReaderPageLocation(chapterIndex: chapterIndex, pageIndex: max(currentPageIndex, 0))
+        if let initialVC = context.coordinator.viewController(at: initialLocation) {
             pvc.setViewControllers([initialVC], direction: .forward, animated: false)
+            context.coordinator.ensureScrollPanDependency(in: pvc)
+            context.coordinator.schedulePrewarmNeighbors(around: initialLocation)
         }
         return pvc
+    }
+
+    static func dismantleUIViewController(_ uiViewController: UIPageViewController, coordinator: Coordinator) {
+        coordinator.resetTransientTransitionState()
+        coordinator.invalidateWarmPool()
     }
 
     private func applyInteractionState(to pvc: UIPageViewController, coordinator: Coordinator, enabled: Bool) {
@@ -207,132 +239,418 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         coordinator.tapGesture?.isEnabled = enabled
         coordinator.edgePanGesture?.isEnabled = enabled
         for gr in pvc.gestureRecognizers {
-            gr.isEnabled = enabled
+            if gr is UITapGestureRecognizer {
+                // 永远禁用 UIKit .pageCurl 自带的隐形点击翻页，统一由自定义热区点击接管
+                gr.isEnabled = false
+            } else {
+                gr.isEnabled = enabled
+            }
+        }
+        if let internalScroll = pvc.view.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView {
+            internalScroll.isScrollEnabled = enabled
         }
     }
 
     func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
         context.coordinator.parent = self
         context.coordinator.pageViewController = pvc
+        context.coordinator.ensureScrollPanDependency(in: pvc)
         pvc.view.backgroundColor = theme.uiBackgroundColor
         applyInteractionState(to: pvc, coordinator: context.coordinator, enabled: isInteractionEnabled)
 
-        let safeIndex = min(max(currentPageIndex, 0), max(pages.count - 1, 0))
-        guard pages.indices.contains(safeIndex) else { return }
-        let targetPage = pages[safeIndex]
+        let currentPagesCount = pageStream.slice(for: chapterIndex)?.pages.count ?? 0
+        let safeIndex = min(max(currentPageIndex, 0), max(currentPagesCount - 1, 0))
+        let targetLocation = ReaderPageLocation(chapterIndex: chapterIndex, pageIndex: safeIndex)
+        guard let (targetSlice, targetPage) = pageStream.page(at: targetLocation) else { return }
 
         if let currentVC = pvc.viewControllers?.first as? SinglePageContentViewController {
-            let pageContentChanged = currentVC.pageRenderToken != targetPage.renderToken
-                || currentVC.appliedTheme != theme
+            let samePosition = currentVC.chapterIndex == targetLocation.chapterIndex
+                && currentVC.pageIndex == targetLocation.pageIndex
+            let styleChanged = currentVC.appliedTheme != theme
                 || currentVC.appliedChrome != chrome
-            let positionChanged = currentVC.chapterIndex != chapterIndex
-                || currentVC.pageIndex != safeIndex
-                || currentVC.totalPages != pages.count
+                || currentVC.layoutSignature != layoutSignature
+            let tokenChangedForSamePosition = samePosition
+                && (currentVC.pageRenderToken != targetPage.renderToken || currentVC.totalPages != targetSlice.pages.count)
+            let isInPlaceStyleUpdate = styleChanged || tokenChangedForSamePosition
 
-            if pageContentChanged || positionChanged,
-               let newVC = context.coordinator.viewController(at: safeIndex) {
-                let chapterDelta = newVC.chapterIndex - currentVC.chapterIndex
-                let isInPlaceTypographyUpdate = (chapterDelta == 0) && pageContentChanged
-                let isAdjacentPageInSameChapter = (chapterDelta == 0) && !pageContentChanged && abs(safeIndex - currentVC.pageIndex) == 1
-                let isAdjacentChapterSwitch = abs(chapterDelta) == 1
-                let isLongChapterJump = abs(chapterDelta) > 1
-
-                if isInPlaceTypographyUpdate {
-                    // 排版/主题/边距即时更新：直接替换控制器，零延迟零动画拖影，确保拖动滑块所见即所得
+            if isInPlaceStyleUpdate {
+                // 排版/主题/边距/字号即时更新：清空旧风格预热池并零动画原地替换，确保拖动排版滑块所见即所得
+                context.coordinator.invalidateWarmPool()
+                context.coordinator.resetTransientTransitionState()
+                if let newVC = context.coordinator.viewController(at: targetLocation) {
                     pvc.setViewControllers([newVC], direction: .forward, animated: false)
-                } else if isAdjacentChapterSwitch || isAdjacentPageInSameChapter {
-                    let direction: UIPageViewController.NavigationDirection
-                    if isAdjacentChapterSwitch {
-                        direction = chapterDelta > 0 ? .forward : .reverse
-                    } else {
-                        direction = safeIndex >= currentVC.pageIndex ? .forward : .reverse
-                    }
-                    let shouldAnimate = !context.coordinator.isAnimatingTransition
-                    if shouldAnimate {
-                        context.coordinator.isAnimatingTransition = true
-                        pvc.setViewControllers([newVC], direction: direction, animated: true) { _ in
-                            context.coordinator.isAnimatingTransition = false
-                        }
-                        // 兜底重置，防止极快连点或中断手势时 UIKit 未回调 completion 导致锁死动画标记
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-                            context.coordinator.isAnimatingTransition = false
-                        }
-                    } else {
-                        pvc.setViewControllers([newVC], direction: direction, animated: false)
-                    }
-                } else if isLongChapterJump {
-                    // 目录/进度条跨多章跳转：轻柔交叉淡入过渡，杜绝硬切闪烁
-                    UIView.transition(
-                        with: pvc.view,
-                        duration: 0.16,
-                        options: [.transitionCrossDissolve, .allowUserInteraction]
-                    ) {
-                        pvc.setViewControllers([newVC], direction: .forward, animated: false)
-                    }
-                } else {
+                    context.coordinator.schedulePrewarmNeighbors(around: targetLocation)
+                }
+                return
+            }
+
+            if samePosition {
+                // 屏幕已精准显示目标章与目标页（例如原生跨章卷页刚落定并完成状态提交）：绝不重复 setViewControllers！
+                currentVC.updateTTSHighlight(activeTTSParagraph)
+                // 若相邻章刚由后台预加载挂入 pageStream，趁空闲立刻预渲染下一章第一页/上一章末页
+                context.coordinator.schedulePrewarmNeighbors(around: targetLocation)
+                return
+            }
+
+            // 严禁打断正在进行中的手指交互拖拽或本协调器发起的点击翻页动画，彻底杜绝两页叠加闪烁
+            if context.coordinator.isInteractiveTransitionInFlight {
+                return
+            }
+            if context.coordinator.isAnimatingTransition,
+               context.coordinator.pendingProgrammaticLocation == currentVC.location {
+                return
+            }
+
+            let chapterDelta = targetLocation.chapterIndex - currentVC.chapterIndex
+            if abs(chapterDelta) <= 1 {
+                let direction: UIPageViewController.NavigationDirection = ReaderContinuousPageStream.isForward(
+                    from: currentVC.location,
+                    to: targetLocation
+                ) ? .forward : .reverse
+                context.coordinator.performAnimatedTurn(
+                    in: pvc,
+                    to: targetLocation,
+                    direction: direction,
+                    commitToParent: false
+                )
+            } else if let newVC = context.coordinator.viewController(at: targetLocation) {
+                // 目录/进度条跨多章跳转：轻柔交叉淡入过渡，杜绝硬切闪烁
+                context.coordinator.resetTransientTransitionState()
+                UIView.transition(
+                    with: pvc.view,
+                    duration: 0.16,
+                    options: [.transitionCrossDissolve, .allowUserInteraction]
+                ) {
                     pvc.setViewControllers([newVC], direction: .forward, animated: false)
                 }
-            } else {
-                // 听读同步高亮局部原地刷新，不重建控制器
-                currentVC.updateTTSHighlight(activeTTSParagraph)
+                context.coordinator.schedulePrewarmNeighbors(around: targetLocation)
             }
-        } else if let newVC = context.coordinator.viewController(at: safeIndex) {
+        } else if let newVC = context.coordinator.viewController(at: targetLocation) {
             pvc.setViewControllers([newVC], direction: .forward, animated: false)
+            context.coordinator.schedulePrewarmNeighbors(around: targetLocation)
         }
     }
 
+    @MainActor
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
+        private struct WarmPageKey: Hashable {
+            let chapterIndex: Int
+            let pageIndex: Int
+            let renderToken: UUID
+            let themeBackgroundHex: String
+            let themeTextHex: String
+            let chrome: ReaderPageChromeConfig
+            let widthBucket: Int
+            let heightBucket: Int
+            let ttsParagraph: String
+        }
+
         var parent: ReaderPageViewController
         weak var pageViewController: UIPageViewController?
         weak var tapGesture: UITapGestureRecognizer?
         weak var edgePanGesture: UIPanGestureRecognizer?
+
         var isAnimatingTransition: Bool = false
+        var isInteractiveTransitionInFlight: Bool = false
+        var pendingProgrammaticLocation: ReaderPageLocation?
+
+        private var programmaticToken: Int = 0
         private var lastEdgeChapterSwitchAt: Date = .distantPast
+        private var warmPool: [WarmPageKey: SinglePageContentViewController] = [:]
+        private var prewarmTask: Task<Void, Never>?
+        private var lastPrewarmSignature: String = ""
+        private var didWireInternalScrollPan: Bool = false
 
         init(_ parent: ReaderPageViewController) {
             self.parent = parent
         }
 
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            parent.isInteractionEnabled
+        func ensureScrollPanDependency(in pvc: UIPageViewController) {
+            guard !didWireInternalScrollPan,
+                  let tap = tapGesture,
+                  let edgePan = edgePanGesture,
+                  let internalScroll = pvc.view.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView else {
+                return
+            }
+            didWireInternalScrollPan = true
+            tap.require(toFail: internalScroll.panGestureRecognizer)
+            internalScroll.panGestureRecognizer.require(toFail: edgePan)
         }
 
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            parent.isInteractionEnabled
+        private func setTransitionActive(_ active: Bool) {
+            parent.transitionTracker.isActive = active
         }
 
-        func viewController(at index: Int) -> SinglePageContentViewController? {
-            guard parent.pages.indices.contains(index) else { return nil }
-            let page = parent.pages[index]
-            return SinglePageContentViewController(
-                chapterIndex: parent.chapterIndex,
+        func resetTransientTransitionState() {
+            programmaticToken &+= 1
+            isAnimatingTransition = false
+            isInteractiveTransitionInFlight = false
+            pendingProgrammaticLocation = nil
+            setTransitionActive(false)
+        }
+
+        func invalidateWarmPool() {
+            prewarmTask?.cancel()
+            prewarmTask = nil
+            warmPool.removeAll(keepingCapacity: false)
+            lastPrewarmSignature = ""
+        }
+
+        private func resolvedPageSize() -> CGSize {
+            if let size = pageViewController?.view.bounds.size, size.width > 10, size.height > 10 {
+                return size
+            }
+            return UIScreen.main.bounds.size
+        }
+
+        private func activeLocation(in pvc: UIPageViewController?) -> ReaderPageLocation {
+            if let vc = pvc?.viewControllers?.first as? SinglePageContentViewController {
+                return vc.location
+            }
+            return ReaderPageLocation(chapterIndex: parent.chapterIndex, pageIndex: max(parent.currentPageIndex, 0))
+        }
+
+        private func warmKey(for location: ReaderPageLocation, page: ReaderPage, size: CGSize) -> WarmPageKey {
+            WarmPageKey(
+                chapterIndex: location.chapterIndex,
+                pageIndex: location.pageIndex,
+                renderToken: page.renderToken,
+                themeBackgroundHex: parent.theme.backgroundHex,
+                themeTextHex: parent.theme.textHex,
+                chrome: parent.chrome,
+                widthBucket: Int(round(size.width)),
+                heightBucket: Int(round(size.height)),
+                ttsParagraph: parent.activeTTSParagraph ?? ""
+            )
+        }
+
+        private func buildViewController(
+            at location: ReaderPageLocation,
+            slice: ReaderChapterSlice,
+            page: ReaderPage,
+            size: CGSize
+        ) -> SinglePageContentViewController {
+            let vc = SinglePageContentViewController(
+                chapterIndex: location.chapterIndex,
                 page: page,
                 theme: parent.theme,
                 chrome: parent.chrome,
                 layoutSignature: parent.layoutSignature,
                 bookName: parent.bookName,
-                chapterProgressText: parent.chapterProgressText,
+                chapterProgressText: slice.progressText,
                 activeTTSParagraph: parent.activeTTSParagraph,
                 onHighlightSelection: parent.onHighlightSelection
             )
+            vc.prewarmLayout(for: size)
+            return vc
         }
+
+        /// O(1) 获取目标页控制器：优先弹出已预热排版好的控制器，避免动画首帧在主线程临时布局掉帧
+        func viewController(at location: ReaderPageLocation) -> SinglePageContentViewController? {
+            guard let (slice, page) = parent.pageStream.page(at: location) else { return nil }
+            let size = resolvedPageSize()
+            let key = warmKey(for: location, page: page, size: size)
+            if let cached = warmPool.removeValue(forKey: key), cached.parent == nil {
+                cached.prewarmLayout(for: size)
+                return cached
+            }
+            return buildViewController(at: location, slice: slice, page: page, size: size)
+        }
+
+        /// 在空闲帧提前预建并预布局相邻页（含下一章第 1 页与上一章末页），确保跨章首帧 120Hz 顺滑
+        func schedulePrewarmNeighbors(around center: ReaderPageLocation) {
+            let size = resolvedPageSize()
+            guard size.width > 10, size.height > 10 else { return }
+
+            let after1 = parent.pageStream.locationAfter(center)
+            let after2 = after1.flatMap { parent.pageStream.locationAfter($0) }
+            let before1 = parent.pageStream.locationBefore(center)
+            let targets = [after1, before1, after2].compactMap { $0 }
+
+            var keepKeys: Set<WarmPageKey> = []
+            var pending: [(ReaderPageLocation, ReaderChapterSlice, ReaderPage, WarmPageKey)] = []
+            var sigParts: [String] = ["\(center.chapterIndex):\(center.pageIndex):\(Int(round(size.width)))x\(Int(round(size.height)))"]
+
+            for loc in targets {
+                guard let (slice, page) = parent.pageStream.page(at: loc) else { continue }
+                let key = warmKey(for: loc, page: page, size: size)
+                keepKeys.insert(key)
+                sigParts.append("\(loc.chapterIndex):\(loc.pageIndex):\(page.renderToken.uuidString)")
+                if warmPool[key] == nil {
+                    pending.append((loc, slice, page, key))
+                }
+            }
+
+            // 清理超出当前相邻窗口的旧预热页，控制内存恒定
+            warmPool = warmPool.filter { keepKeys.contains($0.key) && $0.value.parent == nil }
+
+            let signature = sigParts.joined(separator: "|")
+            if pending.isEmpty && signature == lastPrewarmSignature {
+                return
+            }
+            lastPrewarmSignature = signature
+
+            prewarmTask?.cancel()
+            guard !pending.isEmpty else { return }
+
+            prewarmTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      !self.isAnimatingTransition,
+                      !self.isInteractiveTransitionInFlight else { return }
+                let liveSize = self.resolvedPageSize()
+                // 分帧预热：首帧先预热最紧迫的下一页（如章末 -> 下一章第 1 页），其余让出一次 RunLoop 再预热
+                if let first = pending.first, self.warmPool[first.3] == nil {
+                    self.warmPool[first.3] = self.buildViewController(
+                        at: first.0,
+                        slice: first.1,
+                        page: first.2,
+                        size: liveSize
+                    )
+                }
+                let rest = Array(pending.dropFirst())
+                guard !rest.isEmpty else { return }
+                await Task.yield()
+                guard !Task.isCancelled,
+                      !self.isAnimatingTransition,
+                      !self.isInteractiveTransitionInFlight else { return }
+                let stepSize = self.resolvedPageSize()
+                for entry in rest where self.warmPool[entry.3] == nil {
+                    self.warmPool[entry.3] = self.buildViewController(
+                        at: entry.0,
+                        slice: entry.1,
+                        page: entry.2,
+                        size: stepSize
+                    )
+                }
+            }
+        }
+
+        func performAnimatedTurn(
+            in pvc: UIPageViewController,
+            to targetLocation: ReaderPageLocation,
+            direction: UIPageViewController.NavigationDirection,
+            commitToParent: Bool
+        ) {
+            guard let targetVC = viewController(at: targetLocation) else { return }
+            if isAnimatingTransition || isInteractiveTransitionInFlight {
+                resetTransientTransitionState()
+                pvc.setViewControllers([targetVC], direction: direction, animated: false)
+                if commitToParent {
+                    commitLocationToParent(targetLocation)
+                }
+                schedulePrewarmNeighbors(around: targetLocation)
+                return
+            }
+
+            programmaticToken &+= 1
+            let token = programmaticToken
+            isAnimatingTransition = true
+            pendingProgrammaticLocation = targetLocation
+            setTransitionActive(true)
+
+            let finish: @MainActor () -> Void = { [weak self] in
+                guard let self, self.programmaticToken == token else { return }
+                self.programmaticToken &+= 1
+                self.isAnimatingTransition = false
+                self.pendingProgrammaticLocation = nil
+                self.setTransitionActive(false)
+                if commitToParent {
+                    self.commitLocationToParent(targetLocation)
+                }
+                self.schedulePrewarmNeighbors(around: targetLocation)
+            }
+
+            pvc.setViewControllers([targetVC], direction: direction, animated: true) { _ in
+                MainActor.assumeIsolated {
+                    finish()
+                }
+            }
+            // 兜底解锁，防止极端情况下 UIKit 未回调 completion 导致锁死
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                finish()
+            }
+        }
+
+        private func commitLocationToParent(_ location: ReaderPageLocation) {
+            if location.chapterIndex == parent.chapterIndex {
+                if parent.currentPageIndex != location.pageIndex {
+                    parent.currentPageIndex = location.pageIndex
+                }
+            } else {
+                parent.onCommitAdjacentChapter(location.chapterIndex, location.pageIndex)
+            }
+        }
+
+        // MARK: - UIGestureRecognizerDelegate（严格互斥，消除回弹叠加与误触）
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard parent.isInteractionEnabled else { return false }
+            if gestureRecognizer === tapGesture || gestureRecognizer === edgePanGesture {
+                return !isAnimatingTransition && !isInteractiveTransitionInFlight
+            }
+            return true
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard parent.isInteractionEnabled else { return false }
+            if gestureRecognizer === edgePanGesture, let pan = gestureRecognizer as? UIPanGestureRecognizer {
+                guard !isAnimatingTransition, !isInteractiveTransitionInFlight else { return false }
+                if let currentVC = pageViewController?.viewControllers?.first as? SinglePageContentViewController,
+                   currentVC.hasActiveTextSelection {
+                    return false
+                }
+                let velocity = pan.velocity(in: pan.view)
+                guard abs(velocity.x) > abs(velocity.y) * 1.25 else { return false }
+                let currentLoc = activeLocation(in: pageViewController)
+                let goingForward = velocity.x < 0
+                // 仅当目标方向不在连续页流中（即相邻章尚未预加载完成）时才允许兜底滑动接管
+                return parent.pageStream.shouldAllowFallbackBoundarySwipe(
+                    from: currentLoc,
+                    goingForward: goingForward,
+                    canGoPreviousChapter: parent.canGoPreviousChapter,
+                    canGoNextChapter: parent.canGoNextChapter
+                )
+            }
+            if gestureRecognizer === tapGesture {
+                return !isAnimatingTransition && !isInteractiveTransitionInFlight
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // 严格互斥：绝不允许自定义点击/兜底滑动与 UIKit 原生卷页/滚动手势同时触发
+            false
+        }
+
+        // MARK: - UIPageViewControllerDataSource（三章连续无缝页流）
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
             guard let vc = viewController as? SinglePageContentViewController,
-                  vc.chapterIndex == parent.chapterIndex,
-                  vc.pageIndex > 0 else {
+                  let prevLoc = parent.pageStream.locationBefore(vc.location) else {
                 return nil
             }
-            return self.viewController(at: vc.pageIndex - 1)
+            return self.viewController(at: prevLoc)
         }
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
             guard let vc = viewController as? SinglePageContentViewController,
-                  vc.chapterIndex == parent.chapterIndex,
-                  vc.pageIndex + 1 < parent.pages.count else {
+                  let nextLoc = parent.pageStream.locationAfter(vc.location) else {
                 return nil
             }
-            return self.viewController(at: vc.pageIndex + 1)
+            return self.viewController(at: nextLoc)
+        }
+
+        // MARK: - UIPageViewControllerDelegate
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            willTransitionTo pendingViewControllers: [UIViewController]
+        ) {
+            isInteractiveTransitionInFlight = true
+            setTransitionActive(true)
         }
 
         func pageViewController(
@@ -341,48 +659,62 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             previousViewControllers: [UIViewController],
             transitionCompleted completed: Bool
         ) {
-            guard completed,
-                  let vc = pageViewController.viewControllers?.first as? SinglePageContentViewController,
-                  vc.chapterIndex == parent.chapterIndex else {
-                isAnimatingTransition = false
+            isInteractiveTransitionInFlight = false
+            isAnimatingTransition = false
+            pendingProgrammaticLocation = nil
+            setTransitionActive(false)
+
+            guard let currentVC = pageViewController.viewControllers?.first as? SinglePageContentViewController else {
                 return
             }
-            isAnimatingTransition = false
-            DispatchQueue.main.async {
-                ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
-                self.parent.currentPageIndex = vc.pageIndex
+            let landedLoc = currentVC.location
+            guard completed else {
+                schedulePrewarmNeighbors(around: landedLoc)
+                return
             }
+            ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
+            commitLocationToParent(landedLoc)
+            schedulePrewarmNeighbors(around: landedLoc)
         }
 
+        // MARK: - 未预加载边界兜底滑动 & 热区点击
+
         @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
-            guard parent.isInteractionEnabled, gesture.state == .ended, let view = gesture.view else { return }
+            guard parent.isInteractionEnabled,
+                  !isAnimatingTransition,
+                  !isInteractiveTransitionInFlight,
+                  gesture.state == .ended,
+                  let view = gesture.view else { return }
             let translation = gesture.translation(in: view)
             let velocity = gesture.velocity(in: view)
             guard abs(translation.x) > abs(translation.y) * 1.25 else { return }
             guard Date().timeIntervalSince(lastEdgeChapterSwitchAt) > 0.45 else { return }
 
-            let isAtLastPage = parent.pages.isEmpty || parent.currentPageIndex + 1 >= parent.pages.count
-            let isAtFirstPage = parent.currentPageIndex <= 0
-
-            if isAtLastPage && (translation.x < -55 || (translation.x < -22 && velocity.x < -480)) {
+            let currentLoc = activeLocation(in: pageViewController)
+            if !parent.pageStream.hasPageAfter(currentLoc),
+               parent.canGoNextChapter,
+               (translation.x < -50 || (translation.x < -20 && velocity.x < -460)) {
                 lastEdgeChapterSwitchAt = Date()
-                DispatchQueue.main.async {
-                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
-                    self.parent.onReachNextChapter()
-                }
-            } else if isAtFirstPage && (translation.x > 55 || (translation.x > 22 && velocity.x > 480)) {
+                ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
+                parent.onReachNextChapter()
+            } else if !parent.pageStream.hasPageBefore(currentLoc),
+                      parent.canGoPreviousChapter,
+                      (translation.x > 50 || (translation.x > 20 && velocity.x > 460)) {
                 lastEdgeChapterSwitchAt = Date()
-                DispatchQueue.main.async {
-                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
-                    self.parent.onReachPreviousChapter()
-                }
+                ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
+                parent.onReachPreviousChapter()
             }
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard parent.isInteractionEnabled, let view = gesture.view else { return }
+            guard parent.isInteractionEnabled,
+                  !isAnimatingTransition,
+                  !isInteractiveTransitionInFlight,
+                  let pvc = pageViewController,
+                  let view = gesture.view else { return }
+
             // 若用户当前正在长按选字，点击仅取消选区不误翻页
-            if let currentVC = pageViewController?.viewControllers?.first as? SinglePageContentViewController,
+            if let currentVC = pvc.viewControllers?.first as? SinglePageContentViewController,
                currentVC.hasActiveTextSelection {
                 currentVC.clearTextSelection()
                 return
@@ -390,18 +722,20 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
 
             let loc = gesture.location(in: view)
             let action = ReaderChromeFormatter.resolveTap(location: loc, in: view.bounds.size, mode: parent.chrome.tapZoneMode)
+            let currentLoc = activeLocation(in: pvc)
+
             switch action {
             case .previous:
                 ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
-                if parent.currentPageIndex > 0 {
-                    parent.currentPageIndex -= 1
+                if let prevLoc = parent.pageStream.locationBefore(currentLoc) {
+                    performAnimatedTurn(in: pvc, to: prevLoc, direction: .reverse, commitToParent: true)
                 } else {
                     parent.onReachPreviousChapter()
                 }
             case .next:
                 ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
-                if parent.currentPageIndex + 1 < parent.pages.count {
-                    parent.currentPageIndex += 1
+                if let nextLoc = parent.pageStream.locationAfter(currentLoc) {
+                    performAnimatedTurn(in: pvc, to: nextLoc, direction: .forward, commitToParent: true)
                 } else {
                     parent.onReachNextChapter()
                 }
@@ -412,65 +746,78 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     }
 }
 
-/// 高帧率跟手覆盖翻页视图（支持 1:1 跟手拖拽、甩动速度预测、跨章平滑滑入过渡、长按选字查词划线与听读同步高亮）
+/// 高帧率跟手覆盖翻页视图（接入三章连续页流：章末拖动时底层直接呈现下一章第 1 页，一次跟手动画顺滑跨章、零回弹零二次跳动）
 struct CoverPageTurnView: View {
     let chapterIndex: Int
-    let pages: [ReaderPage]
+    let pageStream: ReaderContinuousPageStream
     @Binding var currentPageIndex: Int
     let theme: ReaderTheme
     let chrome: ReaderPageChromeConfig
     let bookName: String
-    let chapterProgressText: String
     let activeTTSParagraph: String?
     let isInteractionEnabled: Bool
+    let transitionTracker: ReaderTransitionTracker
 
     let onTapCenter: () -> Void
+    let onCommitAdjacentChapter: (_ chapterIndex: Int, _ pageIndex: Int) -> Void
     let onReachPreviousChapter: () -> Void
     let onReachNextChapter: () -> Void
     let onHighlightSelection: (String) -> Void
 
     @State private var dragOffset: CGFloat = 0
     @State private var isAnimatingTurn: Bool = false
-    @State private var chapterEnterOffset: CGFloat = 0
-    @State private var lastObservedChapterIndex: Int = -1
 
     var body: some View {
+        let currentLoc = ReaderPageLocation(chapterIndex: chapterIndex, pageIndex: currentPageIndex)
+        let currentEntry = pageStream.page(at: currentLoc)
+        let nextLoc = pageStream.locationAfter(currentLoc)
+        let nextEntry = nextLoc.flatMap { pageStream.page(at: $0) }
+        let prevLoc = pageStream.locationBefore(currentLoc)
+        let prevEntry = prevLoc.flatMap { pageStream.page(at: $0) }
+
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
             let progress = min(abs(dragOffset) / width, 1.0)
 
             ZStack {
-                if dragOffset < 0, pages.indices.contains(currentPageIndex + 1) {
-                    ReaderStaticPageBody(page: pages[currentPageIndex + 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
+                if dragOffset < 0, let nextEntry {
+                    ReaderStaticPageBody(
+                        page: nextEntry.page,
+                        theme: theme,
+                        chrome: chrome,
+                        bookName: bookName,
+                        chapterProgressText: nextEntry.slice.progressText,
+                        activeTTSParagraph: activeTTSParagraph,
+                        onHighlightSelection: onHighlightSelection
+                    )
                 }
 
-                if pages.indices.contains(currentPageIndex) {
-                    ReaderStaticPageBody(page: pages[currentPageIndex], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
-                        .offset(x: (dragOffset < 0 ? dragOffset : 0) + chapterEnterOffset)
-                        .shadow(color: .black.opacity(dragOffset < 0 ? 0.26 * (1 - progress * 0.5) : 0), radius: 14, x: 5, y: 0)
+                if let currentEntry {
+                    ReaderStaticPageBody(
+                        page: currentEntry.page,
+                        theme: theme,
+                        chrome: chrome,
+                        bookName: bookName,
+                        chapterProgressText: currentEntry.slice.progressText,
+                        activeTTSParagraph: activeTTSParagraph,
+                        onHighlightSelection: onHighlightSelection
+                    )
+                    .offset(x: dragOffset < 0 ? dragOffset : 0)
+                    .shadow(color: .black.opacity(dragOffset < 0 ? 0.26 * (1 - progress * 0.5) : 0), radius: 14, x: 5, y: 0)
                 }
 
-                if dragOffset > 0, pages.indices.contains(currentPageIndex - 1) {
-                    ReaderStaticPageBody(page: pages[currentPageIndex - 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
-                        .offset(x: -width + dragOffset)
-                        .shadow(color: .black.opacity(0.26 * (1 - progress * 0.4)), radius: 14, x: 5, y: 0)
-                }
-            }
-            .onAppear {
-                lastObservedChapterIndex = chapterIndex
-            }
-            .onChange(of: chapterIndex) { oldChap, newChap in
-                guard oldChap != newChap, lastObservedChapterIndex != -1 else {
-                    lastObservedChapterIndex = newChap
-                    return
-                }
-                lastObservedChapterIndex = newChap
-                let delta = newChap - oldChap
-                if abs(delta) == 1 {
-                    chapterEnterOffset = delta > 0 ? width * 0.24 : -width * 0.24
-                    withAnimation(.easeOut(duration: 0.20)) {
-                        chapterEnterOffset = 0
-                    }
+                if dragOffset > 0, let prevEntry {
+                    ReaderStaticPageBody(
+                        page: prevEntry.page,
+                        theme: theme,
+                        chrome: chrome,
+                        bookName: bookName,
+                        chapterProgressText: prevEntry.slice.progressText,
+                        activeTTSParagraph: activeTTSParagraph,
+                        onHighlightSelection: onHighlightSelection
+                    )
+                    .offset(x: -width + dragOffset)
+                    .shadow(color: .black.opacity(0.26 * (1 - progress * 0.4)), radius: 14, x: 5, y: 0)
                 }
             }
             .contentShape(Rectangle())
@@ -478,10 +825,11 @@ struct CoverPageTurnView: View {
                 DragGesture(minimumDistance: 8, coordinateSpace: .local)
                     .onChanged { value in
                         guard isInteractionEnabled, !isAnimatingTurn else { return }
+                        transitionTracker.isActive = true
                         let tx = value.translation.width
-                        if tx < 0 && currentPageIndex + 1 >= pages.count {
+                        if tx < 0 && nextEntry == nil {
                             dragOffset = tx * 0.35
-                        } else if tx > 0 && currentPageIndex == 0 {
+                        } else if tx > 0 && prevEntry == nil {
                             dragOffset = tx * 0.35
                         } else {
                             dragOffset = tx
@@ -495,18 +843,20 @@ struct CoverPageTurnView: View {
 
                         if tx < -threshold || predicted < -width * 0.45 {
                             ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                            if currentPageIndex + 1 < pages.count {
-                                animatePageAdvance(to: -width, delta: 1)
+                            if let nextLoc {
+                                animatePageAdvance(to: -width, target: nextLoc)
                             } else {
                                 dragOffset = 0
+                                transitionTracker.isActive = false
                                 onReachNextChapter()
                             }
                         } else if tx > threshold || predicted > width * 0.45 {
                             ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                            if currentPageIndex > 0 {
-                                animatePageAdvance(to: width, delta: -1)
+                            if let prevLoc {
+                                animatePageAdvance(to: width, target: prevLoc)
                             } else {
                                 dragOffset = 0
+                                transitionTracker.isActive = false
                                 onReachPreviousChapter()
                             }
                         } else {
@@ -520,17 +870,17 @@ struct CoverPageTurnView: View {
                 switch action {
                 case .previous:
                     ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                    if currentPageIndex > 0 {
+                    if let prevLoc {
                         dragOffset = 1
-                        animatePageAdvance(to: width, delta: -1)
+                        animatePageAdvance(to: width, target: prevLoc)
                     } else {
                         onReachPreviousChapter()
                     }
                 case .next:
                     ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                    if currentPageIndex + 1 < pages.count {
+                    if let nextLoc {
                         dragOffset = -1
-                        animatePageAdvance(to: -width, delta: 1)
+                        animatePageAdvance(to: -width, target: nextLoc)
                     } else {
                         onReachNextChapter()
                     }
@@ -541,15 +891,25 @@ struct CoverPageTurnView: View {
         }
     }
 
-    private func animatePageAdvance(to targetOffset: CGFloat, delta: Int) {
+    private func animatePageAdvance(to targetOffset: CGFloat, target: ReaderPageLocation) {
         isAnimatingTurn = true
+        transitionTracker.isActive = true
         withAnimation(.easeOut(duration: 0.20)) {
             dragOffset = targetOffset
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
-            currentPageIndex += delta
-            dragOffset = 0
-            isAnimatingTurn = false
+            var noAnim = Transaction()
+            noAnim.disablesAnimations = true
+            withTransaction(noAnim) {
+                if target.chapterIndex == chapterIndex {
+                    currentPageIndex = target.pageIndex
+                } else {
+                    onCommitAdjacentChapter(target.chapterIndex, target.pageIndex)
+                }
+                dragOffset = 0
+                isAnimatingTurn = false
+            }
+            transitionTracker.isActive = false
         }
     }
 
@@ -557,35 +917,42 @@ struct CoverPageTurnView: View {
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.86)) {
             dragOffset = 0
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+            transitionTracker.isActive = false
+        }
     }
 }
 
-/// 无动画瞬切翻页视图（对齐 Legado pageAnim = none，零延迟即时切页）
+/// 无动画瞬切翻页视图（接入三章连续页流，跨章零延迟瞬切）
 struct InstantPageTurnView: View {
-    let pages: [ReaderPage]
+    let chapterIndex: Int
+    let pageStream: ReaderContinuousPageStream
     @Binding var currentPageIndex: Int
     let theme: ReaderTheme
     let chrome: ReaderPageChromeConfig
     let bookName: String
-    let chapterProgressText: String
     let activeTTSParagraph: String?
     let isInteractionEnabled: Bool
 
     let onTapCenter: () -> Void
+    let onCommitAdjacentChapter: (_ chapterIndex: Int, _ pageIndex: Int) -> Void
     let onReachPreviousChapter: () -> Void
     let onReachNextChapter: () -> Void
     let onHighlightSelection: (String) -> Void
 
     var body: some View {
+        let currentLoc = ReaderPageLocation(chapterIndex: chapterIndex, pageIndex: currentPageIndex)
+        let currentEntry = pageStream.page(at: currentLoc)
+
         GeometryReader { geo in
             Group {
-                if pages.indices.contains(currentPageIndex) {
+                if let currentEntry {
                     ReaderStaticPageBody(
-                        page: pages[currentPageIndex],
+                        page: currentEntry.page,
                         theme: theme,
                         chrome: chrome,
                         bookName: bookName,
-                        chapterProgressText: chapterProgressText,
+                        chapterProgressText: currentEntry.slice.progressText,
                         activeTTSParagraph: activeTTSParagraph,
                         onHighlightSelection: onHighlightSelection
                     )
@@ -601,15 +968,15 @@ struct InstantPageTurnView: View {
                         let tx = value.translation.width
                         if tx < -36 {
                             ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                            if currentPageIndex + 1 < pages.count {
-                                currentPageIndex += 1
+                            if let nextLoc = pageStream.locationAfter(currentLoc) {
+                                commitLocation(nextLoc)
                             } else {
                                 onReachNextChapter()
                             }
                         } else if tx > 36 {
                             ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                            if currentPageIndex > 0 {
-                                currentPageIndex -= 1
+                            if let prevLoc = pageStream.locationBefore(currentLoc) {
+                                commitLocation(prevLoc)
                             } else {
                                 onReachPreviousChapter()
                             }
@@ -622,15 +989,15 @@ struct InstantPageTurnView: View {
                 switch action {
                 case .previous:
                     ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                    if currentPageIndex > 0 {
-                        currentPageIndex -= 1
+                    if let prevLoc = pageStream.locationBefore(currentLoc) {
+                        commitLocation(prevLoc)
                     } else {
                         onReachPreviousChapter()
                     }
                 case .next:
                     ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
-                    if currentPageIndex + 1 < pages.count {
-                        currentPageIndex += 1
+                    if let nextLoc = pageStream.locationAfter(currentLoc) {
+                        commitLocation(nextLoc)
                     } else {
                         onReachNextChapter()
                     }
@@ -638,6 +1005,14 @@ struct InstantPageTurnView: View {
                     onTapCenter()
                 }
             }
+        }
+    }
+
+    private func commitLocation(_ loc: ReaderPageLocation) {
+        if loc.chapterIndex == chapterIndex {
+            currentPageIndex = loc.pageIndex
+        } else {
+            onCommitAdjacentChapter(loc.chapterIndex, loc.pageIndex)
         }
     }
 }
@@ -762,6 +1137,12 @@ final class SinglePageContentViewController: UIViewController {
     private let onHighlightSelection: (String) -> Void
 
     private let textView = SelectableReaderTextView()
+    private var hasPrewarmedLayout: Bool = false
+    private var lastPrewarmedSize: CGSize = .zero
+
+    var location: ReaderPageLocation {
+        ReaderPageLocation(chapterIndex: chapterIndex, pageIndex: pageIndex)
+    }
 
     var hasActiveTextSelection: Bool {
         textView.selectedRange.length > 0
@@ -769,6 +1150,29 @@ final class SinglePageContentViewController: UIViewController {
 
     func clearTextSelection() {
         textView.selectedTextRange = nil
+    }
+
+    /// 提前在空闲帧完成视图加载、AutoLayout 约束求解与 TextKit 2 排版预热，彻底消除跨章首帧主线程布局掉帧
+    func prewarmLayout(for size: CGSize) {
+        guard size.width > 10, size.height > 10 else { return }
+        if hasPrewarmedLayout
+            && abs(lastPrewarmedSize.width - size.width) < 0.5
+            && abs(lastPrewarmedSize.height - size.height) < 0.5 {
+            return
+        }
+        loadViewIfNeeded()
+        if abs(view.bounds.width - size.width) > 0.5 || abs(view.bounds.height - size.height) > 0.5 {
+            view.frame = CGRect(origin: .zero, size: size)
+        }
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        if #available(iOS 16.0, *), let textLayoutManager = textView.textLayoutManager {
+            textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
+        } else {
+            textView.layoutManager.ensureLayout(for: textView.textContainer)
+        }
+        hasPrewarmedLayout = true
+        lastPrewarmedSize = size
     }
 
     init(

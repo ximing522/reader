@@ -157,6 +157,34 @@ actor ChapterStoreActor {
         }
     }
 
+    /// 后台异步持久化阅读进度（翻页/切章防抖到期后在后台线程落盘，避免主线程同步 SQLite I/O 拖卡翻页动画）
+    func persistBookProgress(
+        bookUrl: String,
+        chapterIndex: Int,
+        chapterTitle: String?,
+        chapterPos: Int,
+        clearUnreadBadge: Bool
+    ) {
+        let descriptor = FetchDescriptor<Book>(
+            predicate: #Predicate<Book> { $0.bookUrl == bookUrl }
+        )
+        guard let target = (try? modelContext.fetch(descriptor))?.first else { return }
+        target.durChapterIndex = chapterIndex
+        if let chapterTitle, !chapterTitle.isEmpty {
+            target.durChapterTitle = chapterTitle
+        }
+        target.durChapterPos = chapterPos
+        target.durChapterTime = Date()
+        if clearUnreadBadge {
+            target.lastCheckCount = 0
+        }
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("后台保存阅读进度失败: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     /// 后台分批替换整本书章节目录（保留同 URL 已有缓存，支持 5000+ 章零卡顿）
     func syncChapters(bookUrl: String, parsed: [ParsedChapter], preserveCache: Bool = true) {
         let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(

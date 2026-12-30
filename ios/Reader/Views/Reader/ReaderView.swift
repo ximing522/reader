@@ -7,6 +7,7 @@ struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Query(sort: \ReplaceRuleRecord.sortOrder) private var replaceRules: [ReplaceRuleRecord]
 
     let book: Book
@@ -34,8 +35,12 @@ struct ReaderView: View {
     @State private var lastRepaginateAt: Date = .distantPast
     @State private var lastScheduledSignature: String = ""
     @State private var prefetchTask: Task<Void, Never>? = nil
+    @State private var progressSaveTask: Task<Void, Never>? = nil
     @State private var prefetchedChapterCache = LRUCache<ChapterPrefetchKey, PrefetchedChapterEntry>(capacity: 16)
     @State private var rawChapterCache = LRUCache<String, String>(capacity: 24)
+    @State private var previousChapterSlice: ReaderChapterSlice? = nil
+    @State private var nextChapterSlice: ReaderChapterSlice? = nil
+    @State private var transitionTracker = ReaderTransitionTracker()
 
     @State private var isLoading: Bool = false
     @State private var isSwitchingChapter: Bool = false
@@ -74,6 +79,31 @@ struct ReaderView: View {
 
     private var effectiveLayoutSignature: String {
         "\(settings.layoutSignature)|\(activeResolvedTheme.backgroundHex)|\(activeResolvedTheme.textHex)|\(Int(viewportSize.width))x\(Int(viewportSize.height))"
+    }
+
+    /// 三章连续页流快照（上一章末页 ⇄ 本章全部页 ⇄ 下一章首页），供仿真/平滑/覆盖/无动画无缝跨章翻页使用
+    private var continuousPageStream: ReaderContinuousPageStream {
+        let currentSlice: ReaderChapterSlice?
+        if !pages.isEmpty {
+            let title = chapters.indices.contains(displayedChapterIndex)
+                ? chapters[displayedChapterIndex].title
+                : (pages.first?.chapterTitle ?? book.name)
+            currentSlice = ReaderChapterSlice(
+                chapterIndex: displayedChapterIndex,
+                chapterTitle: title,
+                totalChapters: chapters.count,
+                pages: pages
+            )
+        } else {
+            currentSlice = nil
+        }
+        let validPrev = (previousChapterSlice?.chapterIndex == displayedChapterIndex - 1) ? previousChapterSlice : nil
+        let validNext = (nextChapterSlice?.chapterIndex == displayedChapterIndex + 1) ? nextChapterSlice : nil
+        return ReaderContinuousPageStream(
+            previousChapter: validPrev,
+            currentChapter: currentSlice,
+            nextChapter: validNext
+        )
     }
 
     var body: some View {
@@ -133,7 +163,7 @@ struct ReaderView: View {
                         let changed = abs(viewportSize.width - canvasSize.width) > 1 || abs(viewportSize.height - canvasSize.height) > 1
                         viewportSize = canvasSize
                         if changed {
-                            prefetchedChapterCache.removeAll()
+                            invalidatePrefetchedPages()
                             scheduleRepaginate(immediate: true)
                         }
                     }
@@ -143,7 +173,7 @@ struct ReaderView: View {
                         let changed = abs(viewportSize.width - newSize.width) > 1 || abs(viewportSize.height - newSize.height) > 1
                         viewportSize = newSize
                         if changed {
-                            prefetchedChapterCache.removeAll()
+                            invalidatePrefetchedPages()
                             scheduleRepaginate(immediate: false)
                         }
                     }
@@ -272,21 +302,29 @@ struct ReaderView: View {
             chapterLoadTask?.cancel()
             paginateTask?.cancel()
             prefetchTask?.cancel()
+            progressSaveTask?.cancel()
             stopAutoPaging()
             UIApplication.shared.isIdleTimerDisabled = false
-            saveReadingProgress()
+            flushReadingProgressImmediately()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                flushReadingProgressImmediately()
+            }
         }
         .task { await initializeReader() }
         .onChange(of: effectiveLayoutSignature) { _, _ in
             triggerLayoutUpdate(immediate: false)
         }
         .onChange(of: settings.preloadChapterCount) { _, _ in
-            prefetchNextChapter(after: displayedChapterIndex)
+            prefetchNextChapter(after: displayedChapterIndex, delayMs: 250)
         }
         .onChange(of: tts.activeParagraphText) { _, spoken in
             syncPageToTTSParagraph(spoken)
         }
-        .onChange(of: currentPageIndex) { _, _ in saveReadingProgress() }
+        .onChange(of: currentPageIndex) { _, _ in
+            scheduleProgressPersistence(clearUnreadBadge: false)
+        }
         .sheet(isPresented: $showChapterList) {
             ChapterListSheet(
                 book: book,
@@ -320,7 +358,7 @@ struct ReaderView: View {
         }
         .sheet(isPresented: $showChangeSource) {
             ChangeSourceSheet(book: book) {
-                prefetchedChapterCache.removeAll()
+                invalidatePrefetchedPages()
                 rawChapterCache.removeAll()
                 Task { await initializeReader() }
             }
@@ -333,7 +371,7 @@ struct ReaderView: View {
             }
         }
         .sheet(isPresented: $showReplaceRules, onDismiss: {
-            prefetchedChapterCache.removeAll()
+            invalidatePrefetchedPages()
             scheduleRepaginate(immediate: true)
         }) {
             NavigationStack {
@@ -447,17 +485,20 @@ struct ReaderView: View {
         case .cover:
             CoverPageTurnView(
                 chapterIndex: displayedChapterIndex,
-                pages: pages,
+                pageStream: continuousPageStream,
                 currentPageIndex: $currentPageIndex,
                 theme: theme,
                 chrome: chrome,
                 bookName: book.name,
-                chapterProgressText: chapterProgressText,
                 activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
                 isInteractionEnabled: ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD),
+                transitionTracker: transitionTracker,
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                },
+                onCommitAdjacentChapter: { targetChapter, targetPage in
+                    commitAdjacentChapter(to: targetChapter, pageIndex: targetPage)
                 },
                 onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
                 onReachNextChapter: { goNextChapter() },
@@ -466,17 +507,20 @@ struct ReaderView: View {
 
         case .none:
             InstantPageTurnView(
-                pages: pages,
+                chapterIndex: displayedChapterIndex,
+                pageStream: continuousPageStream,
                 currentPageIndex: $currentPageIndex,
                 theme: theme,
                 chrome: chrome,
                 bookName: book.name,
-                chapterProgressText: chapterProgressText,
                 activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
                 isInteractionEnabled: ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD),
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                },
+                onCommitAdjacentChapter: { targetChapter, targetPage in
+                    commitAdjacentChapter(to: targetChapter, pageIndex: targetPage)
                 },
                 onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
                 onReachNextChapter: { goNextChapter() },
@@ -486,19 +530,24 @@ struct ReaderView: View {
         case .slide, .curl:
             ReaderPageViewController(
                 chapterIndex: displayedChapterIndex,
-                pages: pages,
+                pageStream: continuousPageStream,
                 currentPageIndex: $currentPageIndex,
+                canGoPreviousChapter: displayedChapterIndex > 0,
+                canGoNextChapter: displayedChapterIndex + 1 < chapters.count,
                 transitionStyle: settings.pageTurnMode == .curl ? .pageCurl : .scroll,
                 theme: theme,
                 chrome: chrome,
                 layoutSignature: effectiveLayoutSignature,
                 bookName: book.name,
-                chapterProgressText: chapterProgressText,
                 activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
                 isInteractionEnabled: ReaderChromeFormatter.shouldAllowPageTurn(hudVisible: showHUD),
+                transitionTracker: transitionTracker,
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                },
+                onCommitAdjacentChapter: { targetChapter, targetPage in
+                    commitAdjacentChapter(to: targetChapter, pageIndex: targetPage)
                 },
                 onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
                 onReachNextChapter: { goNextChapter() },
@@ -515,7 +564,7 @@ struct ReaderView: View {
             Button {
                 stopAutoPaging()
                 tts.stop()
-                saveReadingProgress()
+                flushReadingProgressImmediately()
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
@@ -553,7 +602,10 @@ struct ReaderView: View {
             .accessibilityLabel("全文搜索")
 
             if !book.isLocal {
-                Button { showChangeSource = true } label: {
+                Button {
+                    flushReadingProgressImmediately()
+                    showChangeSource = true
+                } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.subheadline.weight(.semibold))
                         .frame(width: 36, height: 36)
@@ -593,7 +645,7 @@ struct ReaderView: View {
                 Button {
                     book.useReplaceRule.toggle()
                     try? modelContext.save()
-                    prefetchedChapterCache.removeAll()
+                    invalidatePrefetchedPages()
                     scheduleRepaginate(immediate: true)
                     showToast(book.useReplaceRule ? "已开启替换净化" : "已关闭替换净化")
                 } label: {
@@ -1039,8 +1091,9 @@ struct ReaderView: View {
             isLoading = false
             isSwitchingChapter = false
             applyTargetPageIndex(jumpToLastPage: jumpToLastPage, restoreCharPos: restoreCharPos)
-            updateBookProgress(index: index, title: chapter.title)
-            prefetchNextChapter(after: index)
+            refreshAdjacentChapterSlices(for: index)
+            scheduleProgressPersistence(clearUnreadBadge: true)
+            prefetchNextChapter(after: index, delayMs: cached.pages.count <= 2 ? 320 : 480)
             if tts.isSpeaking {
                 tts.startSpeaking(text: currentPurifiedContent, bookTitle: book.name, chapterTitle: chapter.title)
             }
@@ -1131,9 +1184,11 @@ struct ReaderView: View {
                 forKey: prefetchKey
             )
             applyTargetPageIndex(jumpToLastPage: jumpToLastPage, restoreCharPos: restoreCharPos)
-            updateBookProgress(index: index, title: chapter.title)
+            refreshAdjacentChapterSlices(for: index)
+            scheduleProgressPersistence(clearUnreadBadge: true)
 
-            prefetchNextChapter(after: index)
+            // 首次打开书本时快速补全下一章（120ms），翻页切章时延后至动画完全落定（450ms）再低优预加载
+            prefetchNextChapter(after: index, delayMs: hadDisplayedPages ? 450 : 120)
 
             if tts.isSpeaking {
                 tts.startSpeaking(text: currentPurifiedContent, bookTitle: book.name, chapterTitle: chapter.title)
@@ -1196,6 +1251,85 @@ struct ReaderView: View {
         }.value
     }
 
+    /// 原生三章连续页流翻过章边界后的 0ms 原子提交（不再异步切章、不再二次 setViewControllers、不阻塞主线程存盘）
+    private func commitAdjacentChapter(to targetIndex: Int, pageIndex targetPageIndex: Int) {
+        guard chapters.indices.contains(targetIndex) else { return }
+        let chapter = chapters[targetIndex]
+        let prefetchKey = ChapterPrefetchKey(
+            bookUrl: book.bookUrl,
+            chapterUrl: chapter.url,
+            chapterTitle: chapter.title,
+            layoutSignature: effectiveLayoutSignature
+        )
+        guard let cached = prefetchedChapterCache.get(prefetchKey),
+              !cached.pages.isEmpty,
+              !CharsetDecoder.looksCorrupted(cached.raw) else {
+            // 极端兜底：目标章恰好被缓存淘汰时走常规异步加载
+            requestChapterLoad(at: targetIndex, jumpToLastPage: targetPageIndex > 0)
+            return
+        }
+
+        // 推进代次门禁并取消可能残留的旧切章/重排任务，杜绝异步回写串章
+        chapterLoadTask?.cancel()
+        paginateTask?.cancel()
+        _ = chapterLoadGate.beginLoad(chapterIndex: targetIndex, chapterUrl: chapter.url)
+
+        let clampedPage = min(max(targetPageIndex, 0), cached.pages.count - 1)
+        errorMessage = nil
+        isLoading = false
+        isSwitchingChapter = false
+        currentChapterIndex = targetIndex
+        displayedChapterIndex = targetIndex
+        currentRawContent = cached.raw
+        currentPurifiedContent = cached.purified
+        pages = cached.pages
+        currentPageIndex = clampedPage
+
+        // 立刻用缓存刷新上一章（刚离开的旧章仍在 LRU 中）与下一章切片，供下一次无缝跨章与预热使用
+        refreshAdjacentChapterSlices(for: targetIndex)
+        scheduleProgressPersistence(clearUnreadBadge: true)
+        prefetchNextChapter(after: targetIndex, delayMs: cached.pages.count <= 2 ? 320 : 480)
+
+        if tts.isSpeaking {
+            tts.startSpeaking(text: currentPurifiedContent, bookTitle: book.name, chapterTitle: chapter.title)
+        }
+    }
+
+    private func invalidatePrefetchedPages() {
+        prefetchedChapterCache.removeAll()
+        previousChapterSlice = nil
+        nextChapterSlice = nil
+    }
+
+    /// 同步从当前排版签名的 LRU 缓存刷新上一章/下一章切片（仅在排版签名完全一致且无乱码时挂入连续页流）
+    private func refreshAdjacentChapterSlices(for centerIndex: Int) {
+        let sig = effectiveLayoutSignature
+        previousChapterSlice = cachedSlice(at: centerIndex - 1, layoutSignature: sig)
+        nextChapterSlice = cachedSlice(at: centerIndex + 1, layoutSignature: sig)
+    }
+
+    private func cachedSlice(at index: Int, layoutSignature: String) -> ReaderChapterSlice? {
+        guard chapters.indices.contains(index) else { return nil }
+        let ch = chapters[index]
+        let key = ChapterPrefetchKey(
+            bookUrl: book.bookUrl,
+            chapterUrl: ch.url,
+            chapterTitle: ch.title,
+            layoutSignature: layoutSignature
+        )
+        guard let entry = prefetchedChapterCache.get(key),
+              !entry.pages.isEmpty,
+              !CharsetDecoder.looksCorrupted(entry.raw) else {
+            return nil
+        }
+        return ReaderChapterSlice(
+            chapterIndex: index,
+            chapterTitle: ch.title,
+            totalChapters: chapters.count,
+            pages: entry.pages
+        )
+    }
+
     /// 统一排版变更入口：去重同签名重复回调避免取消竞态，且保证即使系统暂缓 sheet 后方 .onChange 也能实时重排
     private func triggerLayoutUpdate(immediate: Bool) {
         let sig = effectiveLayoutSignature
@@ -1203,7 +1337,7 @@ struct ReaderView: View {
             return
         }
         lastScheduledSignature = sig
-        prefetchedChapterCache.removeAll()
+        invalidatePrefetchedPages()
         scheduleRepaginate(immediate: immediate)
     }
 
@@ -1250,13 +1384,14 @@ struct ReaderView: View {
                 } else {
                     self.currentPageIndex = min(max(self.currentPageIndex, 0), max(newPages.count - 1, 0))
                 }
-                self.prefetchNextChapter(after: chapIdx)
+                self.refreshAdjacentChapterSlices(for: chapIdx)
+                self.prefetchNextChapter(after: chapIdx, delayMs: 180)
             }
         }
     }
 
-    /// 后台静默多章预加载 + 预排版（支持 1 / 3 / 5 章前瞻 + 上一章，复用原文内存缓存，提升预取命中率确保切章 0ms 动画流畅）
-    private func prefetchNextChapter(after index: Int) {
+    /// 后台静默多章预加载 + 预排版（降为 .utility 优先级 + 翻页动画结束后再启动 + 手势期间自动让步，绝不抢占主线程与 CoreText 锁）
+    private func prefetchNextChapter(after index: Int, delayMs: UInt64 = 450) {
         prefetchTask?.cancel()
         let aheadCount = max(1, min(settings.preloadChapterCount, 5))
         var targetIndices: [Int] = []
@@ -1270,6 +1405,7 @@ struct ReaderView: View {
         guard !targetIndices.isEmpty else { return }
 
         let sig = effectiveLayoutSignature
+        let totalChaptersCount = chapters.count
         let snapshotChapters = targetIndices.map { (index: $0, chapter: chapters[$0], nextUrl: chapters.indices.contains($0 + 1) ? chapters[$0 + 1].url : nil) }
         let container = modelContext.container
         let isLocal = book.isLocal
@@ -1285,8 +1421,14 @@ struct ReaderView: View {
         let convertMode = settings.chineseConvertMode
         let config = ReaderTypographySnapshot(from: settings, resolvedTheme: activeResolvedTheme)
         let size = viewportSize
+        let tracker = transitionTracker
 
-        prefetchTask = Task.detached(priority: .userInitiated) {
+        prefetchTask = Task.detached(priority: .utility) {
+            if delayMs > 0 {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                if Task.isCancelled { return }
+            }
+
             let chapterActor = ChapterStoreActor(modelContainer: container)
             for target in snapshotChapters {
                 if Task.isCancelled { break }
@@ -1297,10 +1439,36 @@ struct ReaderView: View {
                     layoutSignature: sig
                 )
                 let rawKey = "\(bookUrl)|\(target.chapter.url)"
-                let (alreadyCached, cachedRaw) = await MainActor.run {
-                    (self.prefetchedChapterCache.get(targetKey) != nil, self.rawChapterCache.get(rawKey))
+                let (cachedEntry, cachedRaw) = await MainActor.run {
+                    (self.prefetchedChapterCache.get(targetKey), self.rawChapterCache.get(rawKey))
                 }
-                if alreadyCached { continue }
+                if let cachedEntry, !cachedEntry.pages.isEmpty {
+                    await MainActor.run {
+                        guard self.effectiveLayoutSignature == sig else { return }
+                        if target.index == self.displayedChapterIndex + 1, self.nextChapterSlice?.chapterIndex != target.index {
+                            self.nextChapterSlice = ReaderChapterSlice(
+                                chapterIndex: target.index,
+                                chapterTitle: target.chapter.title,
+                                totalChapters: totalChaptersCount,
+                                pages: cachedEntry.pages
+                            )
+                        } else if target.index == self.displayedChapterIndex - 1, self.previousChapterSlice?.chapterIndex != target.index {
+                            self.previousChapterSlice = ReaderChapterSlice(
+                                chapterIndex: target.index,
+                                chapterTitle: target.chapter.title,
+                                totalChapters: totalChaptersCount,
+                                pages: cachedEntry.pages
+                            )
+                        }
+                    }
+                    continue
+                }
+
+                // 若用户当前正在手指拖拽或翻页动画进行中，主动让步避让，绝不与主线程抢占 CPU 与 CoreText 锁
+                while await MainActor.run(body: { tracker.isActive }) {
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                    if Task.isCancelled { return }
+                }
 
                 let rawText: String?
                 if let cachedRaw, !cachedRaw.isEmpty, !CharsetDecoder.looksCorrupted(cachedRaw) {
@@ -1349,6 +1517,11 @@ struct ReaderView: View {
                     continue
                 }
 
+                while await MainActor.run(body: { tracker.isActive }) {
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                    if Task.isCancelled { return }
+                }
+
                 let purifiedBody = ContentPurifier.purify(
                     rawText, bookName: bookName, bookOrigin: bookOrigin,
                     rules: rules, isTitle: false, useReplaceRule: useReplace, chineseConvertMode: convertMode
@@ -1361,7 +1534,7 @@ struct ReaderView: View {
                     chapterTitle: purifiedTitle, bodyText: purifiedBody, viewportSize: size, config: config
                 )
 
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, !prePages.isEmpty else { continue }
                 await MainActor.run {
                     self.rawChapterCache.set(rawText, forKey: rawKey)
                     self.prefetchedChapterCache.set(
@@ -1370,6 +1543,24 @@ struct ReaderView: View {
                     )
                     if self.chapters.indices.contains(target.index) && self.chapters[target.index].url == target.chapter.url {
                         self.chapters[target.index].isDownloaded = true
+                    }
+                    // 若刚预排版好的正好是当前阅读章的下一章或上一章，立即挂入连续页流以触发空闲期页面预渲染
+                    if self.effectiveLayoutSignature == sig {
+                        if target.index == self.displayedChapterIndex + 1 {
+                            self.nextChapterSlice = ReaderChapterSlice(
+                                chapterIndex: target.index,
+                                chapterTitle: target.chapter.title,
+                                totalChapters: totalChaptersCount,
+                                pages: prePages
+                            )
+                        } else if target.index == self.displayedChapterIndex - 1 {
+                            self.previousChapterSlice = ReaderChapterSlice(
+                                chapterIndex: target.index,
+                                chapterTitle: target.chapter.title,
+                                totalChapters: totalChaptersCount,
+                                pages: prePages
+                            )
+                        }
                     }
                 }
             }
@@ -1433,15 +1624,46 @@ struct ReaderView: View {
         }
     }
 
-    private func updateBookProgress(index: Int, title: String) {
-        book.durChapterIndex = index
-        book.durChapterTitle = title
+    /// 防抖后台落盘阅读进度（合并切章与翻页重复触发，800ms 后在后台 @ModelActor 执行 SQLite 写入，翻页动画期间零磁盘 I/O）
+    private func scheduleProgressPersistence(clearUnreadBadge: Bool) {
+        guard !chapters.isEmpty, chapters.indices.contains(displayedChapterIndex) else { return }
+        progressSaveTask?.cancel()
+        let bookUrl = book.bookUrl
+        let targetIndex = displayedChapterIndex
+        let targetTitle = chapters[targetIndex].title
+        let targetPos = pages.indices.contains(currentPageIndex) ? pages[currentPageIndex].charRange.location : 0
+        let container = modelContext.container
+
+        progressSaveTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else { return }
+            let actor = ChapterStoreActor(modelContainer: container)
+            await actor.persistBookProgress(
+                bookUrl: bookUrl,
+                chapterIndex: targetIndex,
+                chapterTitle: targetTitle,
+                chapterPos: targetPos,
+                clearUnreadBadge: clearUnreadBadge
+            )
+        }
+    }
+
+    /// 退出阅读器、退后台或换源前立即把最新进度同步到主线程 Book 模型并落盘一次，确保书架立即可见且绝不丢进度
+    private func flushReadingProgressImmediately() {
+        progressSaveTask?.cancel()
+        progressSaveTask = nil
+        guard !chapters.isEmpty, chapters.indices.contains(displayedChapterIndex) else { return }
+        let targetPos = pages.indices.contains(currentPageIndex) ? pages[currentPageIndex].charRange.location : 0
+        let targetTitle = chapters[displayedChapterIndex].title
+        book.durChapterIndex = displayedChapterIndex
+        book.durChapterTitle = targetTitle
+        book.durChapterPos = targetPos
         book.durChapterTime = Date()
         book.lastCheckCount = 0
         do {
             try modelContext.save()
         } catch {
-            AppLogger.storage.error("更新阅读进度失败: \(error.localizedDescription, privacy: .public)")
+            AppLogger.storage.error("立即保存阅读进度失败: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -1459,20 +1681,6 @@ struct ReaderView: View {
             return
         }
         requestChapterLoad(at: currentChapterIndex + 1, jumpToLastPage: false)
-    }
-
-    private func saveReadingProgress() {
-        book.durChapterIndex = currentChapterIndex
-        if let ch = currentChapter { book.durChapterTitle = ch.title }
-        if pages.indices.contains(currentPageIndex) {
-            book.durChapterPos = pages[currentPageIndex].charRange.location
-        }
-        book.durChapterTime = Date()
-        do {
-            try modelContext.save()
-        } catch {
-            AppLogger.storage.error("保存阅读位置失败: \(error.localizedDescription, privacy: .public)")
-        }
     }
 
     private func saveBookmark() {

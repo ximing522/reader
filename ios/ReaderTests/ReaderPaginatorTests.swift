@@ -285,4 +285,134 @@ final class ReaderPaginatorTests: XCTestCase {
         XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 40, y: 400), in: size, mode: 2), .next)
         XCTAssertEqual(ReaderChromeFormatter.resolveTap(location: CGPoint(x: 360, y: 400), in: size, mode: 2), .previous)
     }
+
+    /// 验证三章连续页流在章末/章首无缝衔接相邻章首末页（dataSource 不返回 nil）、每页携带所属章独立进度文本零跳动，且切章轮换前也能双向连续翻页
+    func testContinuousPageStreamBridgesAdjacentChaptersWithoutBoundaryNil() {
+        let viewport = CGSize(width: 402, height: 796)
+        let cfg = makeConfig()
+        let para = "青灯古卷映疏窗，夜雨微凉落石阶。远山隐约闻猿啸，长夜独行听松涛。"
+        let body = Array(repeating: para, count: 26).joined(separator: "\n")
+
+        let ch0Pages = ReaderPaginator.paginate(chapterTitle: "第一章 启程", bodyText: body, viewportSize: viewport, config: cfg)
+        let ch1Pages = ReaderPaginator.paginate(chapterTitle: "第二章 渡江", bodyText: body, viewportSize: viewport, config: cfg)
+        let ch2Pages = ReaderPaginator.paginate(chapterTitle: "第三章 登楼", bodyText: body, viewportSize: viewport, config: cfg)
+
+        XCTAssertGreaterThanOrEqual(ch0Pages.count, 2)
+        XCTAssertGreaterThanOrEqual(ch1Pages.count, 2)
+        XCTAssertGreaterThanOrEqual(ch2Pages.count, 2)
+
+        let slice0 = ReaderChapterSlice(chapterIndex: 0, chapterTitle: "第一章 启程", totalChapters: 3, pages: ch0Pages)
+        let slice1 = ReaderChapterSlice(chapterIndex: 1, chapterTitle: "第二章 渡江", totalChapters: 3, pages: ch1Pages)
+        let slice2 = ReaderChapterSlice(chapterIndex: 2, chapterTitle: "第三章 登楼", totalChapters: 3, pages: ch2Pages)
+
+        let stream = ReaderContinuousPageStream(previousChapter: slice0, currentChapter: slice1, nextChapter: slice2)
+
+        // 本章末页 -> 无缝返回下一章第 1 页，绝不返回 nil 触发原生回弹
+        let ch1Last = ReaderPageLocation(chapterIndex: 1, pageIndex: ch1Pages.count - 1)
+        let nextFromCh1Last = stream.locationAfter(ch1Last)
+        XCTAssertEqual(nextFromCh1Last, ReaderPageLocation(chapterIndex: 2, pageIndex: 0))
+        XCTAssertTrue(stream.hasPageAfter(ch1Last))
+
+        // 下一章第 1 页在翻页拖动过程中已携带新章独立进度与页码，杜绝松手后页码/进度跳动
+        let ch1Entry = stream.page(at: ch1Last)
+        let ch2FirstEntry = stream.page(at: ReaderPageLocation(chapterIndex: 2, pageIndex: 0))
+        XCTAssertEqual(ch1Entry?.slice.progressText, "66.7%")
+        XCTAssertEqual(ch2FirstEntry?.slice.progressText, "100.0%")
+        XCTAssertEqual(ch2FirstEntry?.page.pageIndex, 0)
+        XCTAssertEqual(ch2FirstEntry?.page.totalPages, ch2Pages.count)
+
+        // 连续极速快翻保护：即便 SwiftUI 尚未轮换 currentChapter 到第 2 章，第 2 章首页前后仍可双向无缝定位
+        XCTAssertEqual(stream.locationAfter(ReaderPageLocation(chapterIndex: 2, pageIndex: 0)), ReaderPageLocation(chapterIndex: 2, pageIndex: 1))
+        XCTAssertEqual(stream.locationBefore(ReaderPageLocation(chapterIndex: 2, pageIndex: 0)), ch1Last)
+
+        // 本章首页 -> 无缝返回上一章末页
+        let ch1First = ReaderPageLocation(chapterIndex: 1, pageIndex: 0)
+        let prevFromCh1First = stream.locationBefore(ch1First)
+        XCTAssertEqual(prevFromCh1First, ReaderPageLocation(chapterIndex: 0, pageIndex: ch0Pages.count - 1))
+        XCTAssertTrue(stream.hasPageBefore(ch1First))
+        XCTAssertEqual(stream.locationAfter(ReaderPageLocation(chapterIndex: 0, pageIndex: ch0Pages.count - 1)), ch1First)
+    }
+
+    /// 验证手势互斥门禁：相邻章已在连续页流中就绪时彻底禁用兜底 edgePan，杜绝二次切章叠加；仅在未预加载边界允许接管
+    func testFallbackBoundarySwipeMutualExclusion() {
+        let viewport = CGSize(width: 402, height: 796)
+        let cfg = makeConfig()
+        let body = Array(repeating: "风吹柳絮满城飞，春水初生映落晖。", count: 24).joined(separator: "\n")
+
+        let ch0Pages = ReaderPaginator.paginate(chapterTitle: "第一章", bodyText: body, viewportSize: viewport, config: cfg)
+        let ch1Pages = ReaderPaginator.paginate(chapterTitle: "第二章", bodyText: body, viewportSize: viewport, config: cfg)
+        let ch2Pages = ReaderPaginator.paginate(chapterTitle: "第三章", bodyText: body, viewportSize: viewport, config: cfg)
+
+        let slice0 = ReaderChapterSlice(chapterIndex: 0, chapterTitle: "第一章", totalChapters: 3, pages: ch0Pages)
+        let slice1 = ReaderChapterSlice(chapterIndex: 1, chapterTitle: "第二章", totalChapters: 3, pages: ch1Pages)
+        let slice2 = ReaderChapterSlice(chapterIndex: 2, chapterTitle: "第三章", totalChapters: 3, pages: ch2Pages)
+
+        let ch1First = ReaderPageLocation(chapterIndex: 1, pageIndex: 0)
+        let ch1Last = ReaderPageLocation(chapterIndex: 1, pageIndex: ch1Pages.count - 1)
+
+        // 1) 相邻章均已预加载就绪：两个方向的兜底边界手势都必须返回 false（完全交给原生连续页流）
+        let readyStream = ReaderContinuousPageStream(previousChapter: slice0, currentChapter: slice1, nextChapter: slice2)
+        XCTAssertFalse(readyStream.shouldAllowFallbackBoundarySwipe(from: ch1Last, goingForward: true, canGoPreviousChapter: true, canGoNextChapter: true))
+        XCTAssertFalse(readyStream.shouldAllowFallbackBoundarySwipe(from: ch1First, goingForward: false, canGoPreviousChapter: true, canGoNextChapter: true))
+
+        // 2) 相邻章尚未预加载完成：仅在边界且存在下一/上一章时允许兜底手势接管，章内页和全书首末章禁止触发
+        let unreadyStream = ReaderContinuousPageStream(previousChapter: nil, currentChapter: slice1, nextChapter: nil)
+        XCTAssertTrue(unreadyStream.shouldAllowFallbackBoundarySwipe(from: ch1Last, goingForward: true, canGoPreviousChapter: true, canGoNextChapter: true))
+        XCTAssertTrue(unreadyStream.shouldAllowFallbackBoundarySwipe(from: ch1First, goingForward: false, canGoPreviousChapter: true, canGoNextChapter: true))
+        XCTAssertFalse(unreadyStream.shouldAllowFallbackBoundarySwipe(from: ch1First, goingForward: true, canGoPreviousChapter: true, canGoNextChapter: true))
+        XCTAssertFalse(unreadyStream.shouldAllowFallbackBoundarySwipe(from: ch1Last, goingForward: true, canGoPreviousChapter: true, canGoNextChapter: false))
+        XCTAssertFalse(unreadyStream.shouldAllowFallbackBoundarySwipe(from: ch1First, goingForward: false, canGoPreviousChapter: false, canGoNextChapter: true))
+    }
+
+    /// 验证单页渲染控制器预热布局（在翻页动画首帧前提前完成视图构建与 TextKit 排版）
+    @MainActor
+    func testSinglePageControllerPrewarmLayoutPreparesViewAndLocation() {
+        let viewport = CGSize(width: 402, height: 796)
+        let cfg = makeConfig()
+        let pages = ReaderPaginator.paginate(
+            chapterTitle: "第三章 预热测试",
+            bodyText: "明月松间照，清泉石上流。\n竹喧归浣女，莲动下渔舟。",
+            viewportSize: viewport,
+            config: cfg
+        )
+        guard let firstPage = pages.first else {
+            return XCTFail("分页结果不应为空")
+        }
+
+        let chrome = ReaderPageChromeConfig(
+            marginLeft: 16,
+            marginRight: 16,
+            marginTop: 6,
+            marginBottom: 6,
+            showHeader: true,
+            showFooter: true,
+            showFooterTime: true,
+            showFooterBattery: false,
+            showHeaderFooterDivider: false,
+            headerFooterFontSize: 11,
+            tapZoneMode: 0,
+            hapticEnabled: false
+        )
+        let vc = SinglePageContentViewController(
+            chapterIndex: 2,
+            page: firstPage,
+            theme: ReaderTheme.presets[0],
+            chrome: chrome,
+            layoutSignature: "sig-v1",
+            bookName: "测试书籍",
+            chapterProgressText: "30.0%",
+            activeTTSParagraph: nil,
+            onHighlightSelection: { _ in }
+        )
+
+        XCTAssertEqual(vc.location, ReaderPageLocation(chapterIndex: 2, pageIndex: 0))
+        XCTAssertFalse(vc.isViewLoaded)
+        vc.prewarmLayout(for: viewport)
+        XCTAssertTrue(vc.isViewLoaded)
+        XCTAssertEqual(vc.view.bounds.size.width, viewport.width, accuracy: 0.5)
+        XCTAssertEqual(vc.view.bounds.size.height, viewport.height, accuracy: 0.5)
+        // 同尺寸重复调用应幂等且保持原尺寸
+        vc.prewarmLayout(for: viewport)
+        XCTAssertEqual(vc.view.bounds.size.height, viewport.height, accuracy: 0.5)
+    }
 }

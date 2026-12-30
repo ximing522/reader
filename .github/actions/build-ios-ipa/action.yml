@@ -68,21 +68,27 @@ runs:
     - name: Cache Swift Package Manager dependencies
       uses: actions/cache@v4
       with:
-        path: |
-          ios/build/SourcePackages
-          ~/Library/Caches/org.swift.swiftpm
-        key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/project.yml') }}
+        path: ios/build/SourcePackages
+        key: spm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/project.yml') }}
         restore-keys: |
-          spm-${{ runner.os }}-${{ runner.arch }}-
+          spm-v2-${{ runner.os }}-${{ runner.arch }}-
 
     - name: Resolve Swift Package dependencies
       shell: bash
       working-directory: ios
       run: |
-        xcodebuild -resolvePackageDependencies \
+        rm -rf ~/Library/Caches/org.swift.swiftpm
+        if ! xcodebuild -resolvePackageDependencies \
           -project Reader.xcodeproj \
           -scheme Reader \
-          -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+          -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"; then
+          echo "Retrying SPM resolution with clean SourcePackages directory..."
+          rm -rf "$PWD/build/SourcePackages" ~/Library/Caches/org.swift.swiftpm
+          xcodebuild -resolvePackageDependencies \
+            -project Reader.xcodeproj \
+            -scheme Reader \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+        fi
 
     - name: Run Unit Tests (ReaderTests)
       shell: bash

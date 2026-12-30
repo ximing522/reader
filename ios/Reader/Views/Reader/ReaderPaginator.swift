@@ -1,7 +1,39 @@
 import UIKit
 
+/// 跨线程安全的排版参数快照（供后台线程执行 TextKit 分页，绝不阻塞主线程）
+struct ReaderTypographySnapshot: Sendable, Hashable {
+    let fontFamilyRaw: String
+    let fontWeightLevel: Int
+    let fontSize: Double
+    let lineSpacing: Double
+    let letterSpacing: Double
+    let paragraphSpacing: Double
+    let horizontalMargin: Double
+    let verticalMargin: Double
+    let indentParagraph: Bool
+    let textJustified: Bool
+    let titleAlignment: Int
+    let textHex: String
+
+    @MainActor
+    init(from settings: AppSettings) {
+        self.fontFamilyRaw = settings.fontFamily.rawValue
+        self.fontWeightLevel = settings.fontWeightLevel
+        self.fontSize = settings.fontSize
+        self.lineSpacing = settings.lineSpacing
+        self.letterSpacing = settings.letterSpacing
+        self.paragraphSpacing = settings.paragraphSpacing
+        self.horizontalMargin = settings.horizontalMargin
+        self.verticalMargin = settings.verticalMargin
+        self.indentParagraph = settings.indentParagraph
+        self.textJustified = settings.textJustified
+        self.titleAlignment = settings.titleAlignment
+        self.textHex = settings.activeTheme.textHex
+    }
+}
+
 /// 单个分页数据
-struct ReaderPage: Identifiable {
+struct ReaderPage: Identifiable, @unchecked Sendable {
     let id: Int
     let pageIndex: Int
     let totalPages: Int
@@ -10,70 +42,72 @@ struct ReaderPage: Identifiable {
     let charRange: NSRange
 }
 
-/// 原生 TextKit 精准排版分页器（完整支持字号、字体族、字重、行距、字距、段距、上下左右页边距、首行缩进、对齐与标题样式）
+/// 原生 TextKit 后台异步精准排版分页器
 enum ReaderPaginator {
-    static func buildAttributedChapter(
+    /// 在后台线程执行章节正文排版与分页，彻底消除打开长章节、切章与拖动字号滑块时的主线程掉帧
+    static func paginateAsync(
         chapterTitle: String,
         bodyText: String,
-        settings: AppSettings
-    ) -> NSAttributedString {
-        let theme = settings.activeTheme
-        let textColor = theme.uiTextColor
-
-        let titleFont = settings.fontFamily.uiFont(size: CGFloat(settings.fontSize + 5), weight: .bold)
-        let bodyFont = settings.fontFamily.uiFont(size: CGFloat(settings.fontSize), weightLevel: settings.fontWeightLevel)
-
-        let titlePara = NSMutableParagraphStyle()
-        titlePara.lineSpacing = 6
-        titlePara.paragraphSpacing = CGFloat(settings.paragraphSpacing + 14)
-        titlePara.alignment = settings.titleAlignment == 1 ? .center : .left
-
-        let bodyPara = NSMutableParagraphStyle()
-        bodyPara.lineSpacing = CGFloat(settings.lineSpacing)
-        bodyPara.paragraphSpacing = CGFloat(settings.paragraphSpacing)
-        bodyPara.alignment = settings.textJustified ? .justified : .left
-        bodyPara.lineBreakMode = .byWordWrapping
-
-        let fullAttr = NSMutableAttributedString()
-        if settings.titleAlignment != 2 && !chapterTitle.isEmpty {
-            fullAttr.append(NSAttributedString(
-                string: chapterTitle + "\n",
-                attributes: [
-                    .font: titleFont,
-                    .foregroundColor: textColor,
-                    .paragraphStyle: titlePara,
-                    .kern: CGFloat(settings.letterSpacing * 0.5)
-                ]
-            ))
-        }
-
-        let formattedBody = ContentPurifier.formatParagraphs(bodyText, indent: settings.indentParagraph)
-        fullAttr.append(NSAttributedString(
-            string: formattedBody.isEmpty ? "本章暂无正文内容" : formattedBody,
-            attributes: [
-                .font: bodyFont,
-                .foregroundColor: textColor,
-                .paragraphStyle: bodyPara,
-                .kern: CGFloat(settings.letterSpacing)
-            ]
-        ))
-        return fullAttr
+        viewportSize: CGSize,
+        config: ReaderTypographySnapshot
+    ) async -> [ReaderPage] {
+        await Task.detached(priority: .userInitiated) {
+            paginate(chapterTitle: chapterTitle, bodyText: bodyText, viewportSize: viewportSize, config: config)
+        }.value
     }
 
     static func paginate(
         chapterTitle: String,
         bodyText: String,
         viewportSize: CGSize,
-        settings: AppSettings
+        config: ReaderTypographySnapshot
     ) -> [ReaderPage] {
-        let horizontalInset = CGFloat(settings.horizontalMargin)
-        let verticalInset = CGFloat(settings.verticalMargin)
+        let horizontalInset = CGFloat(config.horizontalMargin)
+        let verticalInset = CGFloat(config.verticalMargin)
         let textWidth = max(120, viewportSize.width - horizontalInset * 2)
-        // 预留顶部眉题、底部页码与上下页边距
         let textHeight = max(160, viewportSize.height - 96 - verticalInset * 2)
         let containerSize = CGSize(width: textWidth, height: textHeight)
 
-        let fullAttr = buildAttributedChapter(chapterTitle: chapterTitle, bodyText: bodyText, settings: settings)
+        let family = ReaderFontFamily(rawValue: config.fontFamilyRaw) ?? .system
+        let textColor = UIColor(hex: config.textHex)
+        let titleFont = family.uiFont(size: CGFloat(config.fontSize + 5), weight: .bold)
+        let bodyFont = family.uiFont(size: CGFloat(config.fontSize), weightLevel: config.fontWeightLevel)
+
+        let titlePara = NSMutableParagraphStyle()
+        titlePara.lineSpacing = 6
+        titlePara.paragraphSpacing = CGFloat(config.paragraphSpacing + 14)
+        titlePara.alignment = config.titleAlignment == 1 ? .center : .left
+
+        let bodyPara = NSMutableParagraphStyle()
+        bodyPara.lineSpacing = CGFloat(config.lineSpacing)
+        bodyPara.paragraphSpacing = CGFloat(config.paragraphSpacing)
+        bodyPara.alignment = config.textJustified ? .justified : .left
+        bodyPara.lineBreakMode = .byWordWrapping
+
+        let fullAttr = NSMutableAttributedString()
+        if config.titleAlignment != 2 && !chapterTitle.isEmpty {
+            fullAttr.append(NSAttributedString(
+                string: chapterTitle + "\n",
+                attributes: [
+                    .font: titleFont,
+                    .foregroundColor: textColor,
+                    .paragraphStyle: titlePara,
+                    .kern: CGFloat(config.letterSpacing * 0.5)
+                ]
+            ))
+        }
+
+        let formattedBody = ContentPurifier.formatParagraphs(bodyText, indent: config.indentParagraph)
+        fullAttr.append(NSAttributedString(
+            string: formattedBody.isEmpty ? "本章暂无正文内容" : formattedBody,
+            attributes: [
+                .font: bodyFont,
+                .foregroundColor: textColor,
+                .paragraphStyle: bodyPara,
+                .kern: CGFloat(config.letterSpacing)
+            ]
+        ))
+
         let textStorage = NSTextStorage(attributedString: fullAttr)
         let layoutManager = NSLayoutManager()
         textStorage.addLayoutManager(layoutManager)
@@ -101,10 +135,7 @@ enum ReaderPaginator {
         if rawPages.isEmpty {
             let fallback = NSAttributedString(
                 string: chapterTitle + "\n\n本章暂无正文内容",
-                attributes: [
-                    .font: settings.fontFamily.uiFont(size: CGFloat(settings.fontSize), weightLevel: settings.fontWeightLevel),
-                    .foregroundColor: settings.activeTheme.uiTextColor
-                ]
+                attributes: [.font: bodyFont, .foregroundColor: textColor]
             )
             rawPages.append((fallback, NSRange(location: 0, length: fallback.length)))
         }

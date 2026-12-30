@@ -1,30 +1,25 @@
 import SwiftUI
 import SwiftData
 
-/// 目录与书签抽屉弹窗（支持章节检索、倒序切换、缓存状态指示与一键定位当前章）
+/// 目录与书签抽屉弹窗（接收轻量 ChapterSummary 数组 + 防抖后台过滤 + 原生 List 懒加载复用，5000+ 章毫秒级秒开流畅滚动）
 struct ChapterListSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \BookmarkRecord.createdAt, order: .reverse) private var allBookmarks: [BookmarkRecord]
 
     let book: Book
-    let chapters: [BookChapter]
+    let chapters: [ChapterSummary]
     let currentIndex: Int
     let onSelectChapter: (Int) -> Void
 
     @State private var activeTab: Int = 0 // 0: 目录, 1: 书签
     @State private var searchText: String = ""
     @State private var isReversed: Bool = false
+    @State private var displayedChapters: [ChapterSummary] = []
+    @State private var filterTask: Task<Void, Never>? = nil
 
     private var bookBookmarks: [BookmarkRecord] {
         allBookmarks.filter { $0.bookUrl == book.bookUrl }
-    }
-
-    private var displayedChapters: [BookChapter] {
-        let base = isReversed ? Array(chapters.reversed()) : chapters
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return base }
-        return base.filter { $0.title.localizedCaseInsensitiveContains(q) }
     }
 
     var body: some View {
@@ -40,7 +35,7 @@ struct ChapterListSheet: View {
 
                 if activeTab == 0 {
                     ScrollViewReader { proxy in
-                        List(displayedChapters, id: \.index) { ch in
+                        List(displayedChapters) { ch in
                             Button {
                                 onSelectChapter(ch.index)
                             } label: {
@@ -67,8 +62,27 @@ struct ChapterListSheet: View {
                         }
                         .listStyle(.plain)
                         .onAppear {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                            rebuildDisplayedChapters(debounce: false)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                                 proxy.scrollTo(currentIndex, anchor: .center)
+                            }
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                HStack(spacing: 12) {
+                                    Button {
+                                        isReversed.toggle()
+                                        rebuildDisplayedChapters(debounce: false)
+                                    } label: {
+                                        Label(isReversed ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
+                                    }
+                                    Button {
+                                        withAnimation { proxy.scrollTo(currentIndex, anchor: .center) }
+                                    } label: {
+                                        Image(systemName: "scope")
+                                    }
+                                    .accessibilityLabel("定位当前章节")
+                                }
                             }
                         }
                     }
@@ -82,19 +96,12 @@ struct ChapterListSheet: View {
                                     onSelectChapter(bm.chapterIndex)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(bm.chapterTitle)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
+                                        Text(bm.chapterTitle).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                                         if !bm.quoteText.isEmpty {
-                                            Text("“\(bm.quoteText)”")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
+                                            Text("“\(bm.quoteText)”").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                         }
                                         if !bm.note.isEmpty {
-                                            Text("批注：\(bm.note)")
-                                                .font(.caption)
-                                                .foregroundStyle(Color.accentColor)
+                                            Text("批注：\(bm.note)").font(.caption).foregroundStyle(Color.accentColor)
                                         }
                                     }
                                 }
@@ -111,19 +118,35 @@ struct ChapterListSheet: View {
             .navigationTitle(book.name)
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "搜索章节名称")
+            .onChange(of: searchText) { _, _ in
+                rebuildDisplayedChapters(debounce: true)
+            }
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if activeTab == 0 {
-                        Button {
-                            isReversed.toggle()
-                        } label: {
-                            Label(isReversed ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
-                        }
-                    }
-                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("关闭") { dismiss() }
                 }
+            }
+        }
+    }
+
+    private func rebuildDisplayedChapters(debounce: Bool) {
+        filterTask?.cancel()
+        let sourceList = chapters
+        let reversed = isReversed
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        filterTask = Task.detached(priority: .userInitiated) {
+            if debounce {
+                try? await Task.sleep(nanoseconds: 140_000_000)
+                if Task.isCancelled { return }
+            }
+            var result = reversed ? Array(sourceList.reversed()) : sourceList
+            if !query.isEmpty {
+                result = result.filter { $0.title.localizedCaseInsensitiveContains(query) }
+            }
+            if Task.isCancelled { return }
+            await MainActor.run {
+                self.displayedChapters = result
             }
         }
     }

@@ -2,7 +2,7 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// 原生沉浸式阅读器（Apple Books 优雅纸感排版 + 功能层 Liquid Glass 悬浮 HUD + 实时响应排版自定义）
+/// 原生沉浸式阅读器（后台异步 TextKit 分页 + 预排版下一章内存缓存 + 轻量 ChapterSummary 目录 + LazyVStack 滚动 + 后台全文检索）
 struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -14,13 +14,17 @@ struct ReaderView: View {
     @State private var tts = TTSService.shared
 
     @State private var bookSource: LegadoBookSource? = nil
-    @State private var chapters: [BookChapter] = []
+    @State private var chapters: [ChapterSummary] = []
     @State private var currentChapterIndex: Int = 0
     @State private var currentRawContent: String = ""
     @State private var currentPurifiedContent: String = ""
     @State private var pages: [ReaderPage] = []
     @State private var currentPageIndex: Int = 0
     @State private var viewportSize: CGSize = UIScreen.main.bounds.size
+
+    // 后台分页与下一章预排版缓存（切章 0ms 瞬开）
+    @State private var paginateTask: Task<Void, Never>? = nil
+    @State private var prefetchedChapterCache: [Int: (raw: String, purified: String, pages: [ReaderPage], signature: String)] = [:]
 
     @State private var isLoading: Bool = false
     @State private var errorMessage: String? = nil
@@ -38,7 +42,7 @@ struct ReaderView: View {
     @State private var bookmarkNote: String = ""
     @State private var toastMessage: String? = nil
 
-    private var currentChapter: BookChapter? {
+    private var currentChapter: ChapterSummary? {
         chapters.indices.contains(currentChapterIndex) ? chapters[currentChapterIndex] : nil
     }
 
@@ -91,13 +95,13 @@ struct ReaderView: View {
                 .onAppear {
                     if geo.size.width > 0 && geo.size.height > 0 {
                         viewportSize = geo.size
-                        repaginate()
+                        scheduleRepaginate(debounceMs: 0)
                     }
                 }
                 .onChange(of: geo.size) { _, newSize in
                     if newSize.width > 0 && newSize.height > 0 {
                         viewportSize = newSize
-                        repaginate()
+                        scheduleRepaginate(debounceMs: 40)
                     }
                 }
             }
@@ -161,13 +165,15 @@ struct ReaderView: View {
             setupTTSCallbacks()
         }
         .onDisappear {
+            paginateTask?.cancel()
             stopAutoPaging()
             UIApplication.shared.isIdleTimerDisabled = false
             saveReadingProgress()
         }
         .task { await initializeReader() }
         .onChange(of: settings.layoutSignature) { _, _ in
-            applyPurifyAndPaginate()
+            prefetchedChapterCache.removeAll()
+            scheduleRepaginate(debounceMs: 35)
         }
         .onChange(of: currentPageIndex) { _, _ in saveReadingProgress() }
         .sheet(isPresented: $showChapterList) {
@@ -183,19 +189,28 @@ struct ReaderView: View {
             )
         }
         .sheet(isPresented: $showSettingsSheet) {
-            ReaderSettingsSheet { applyPurifyAndPaginate() }
+            ReaderSettingsSheet {
+                prefetchedChapterCache.removeAll()
+                scheduleRepaginate(debounceMs: 35)
+            }
         }
         .sheet(isPresented: $showChangeSource) {
-            ChangeSourceSheet(book: book) { Task { await initializeReader() } }
+            ChangeSourceSheet(book: book) {
+                prefetchedChapterCache.removeAll()
+                Task { await initializeReader() }
+            }
         }
         .sheet(isPresented: $showBookSearch) {
-            BookSearchSheet(book: book, chapters: chapters) { chapIndex in
+            BookSearchSheet(book: book) { chapIndex in
                 showBookSearch = false
                 showHUD = false
                 Task { await loadChapter(at: chapIndex) }
             }
         }
-        .sheet(isPresented: $showReplaceRules, onDismiss: { applyPurifyAndPaginate() }) {
+        .sheet(isPresented: $showReplaceRules, onDismiss: {
+            prefetchedChapterCache.removeAll()
+            scheduleRepaginate(debounceMs: 0)
+        }) {
             NavigationStack {
                 ReplaceRuleListView()
                     .toolbar {
@@ -214,7 +229,7 @@ struct ReaderView: View {
         }
     }
 
-    // MARK: - 阅读内容画布（4 种翻页模式，严格纯色无玻璃）
+    // MARK: - 阅读内容画布（LazyVStack 滚动 / 跟手覆盖 / 仿真与平滑）
 
     @ViewBuilder
     private func readerCanvas(theme: ReaderTheme, size: CGSize) -> some View {
@@ -223,7 +238,7 @@ struct ReaderView: View {
             let paragraphs = ContentPurifier.formatParagraphs(currentPurifiedContent, indent: settings.indentParagraph)
                 .components(separatedBy: "\n")
             ScrollView {
-                VStack(alignment: settings.titleAlignment == 1 ? .center : .leading, spacing: CGFloat(settings.paragraphSpacing)) {
+                LazyVStack(alignment: settings.titleAlignment == 1 ? .center : .leading, spacing: CGFloat(settings.paragraphSpacing)) {
                     if settings.titleAlignment != 2 {
                         Text(currentChapter?.title ?? "")
                             .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + 5), weightLevel: 2))
@@ -306,7 +321,7 @@ struct ReaderView: View {
         }
     }
 
-    // MARK: - 功能层 Liquid Glass 顶部悬浮 HUD
+    // MARK: - 功能层 Liquid Glass 顶部与底部 HUD
 
     private var topGlassHUD: some View {
         HStack(spacing: 10) {
@@ -378,7 +393,8 @@ struct ReaderView: View {
                 Button {
                     book.useReplaceRule.toggle()
                     try? modelContext.save()
-                    applyPurifyAndPaginate()
+                    prefetchedChapterCache.removeAll()
+                    scheduleRepaginate(debounceMs: 0)
                     showToast(book.useReplaceRule ? "已开启替换净化" : "已关闭替换净化")
                 } label: {
                     Label(book.useReplaceRule ? "关闭本书替换净化" : "开启本书替换净化", systemImage: "checkmark.circle")
@@ -386,14 +402,15 @@ struct ReaderView: View {
                 if !book.isLocal, let source = bookSource {
                     Button {
                         BookCacheManager.shared.downloadChapters(
-                            book: book,
+                            bookUrl: book.bookUrl,
+                            bookName: book.name,
                             chapters: chapters,
                             source: source,
                             fromIndex: currentChapterIndex,
                             count: 50,
-                            modelContext: modelContext
+                            modelContainer: modelContext.container
                         )
-                        showToast("已开始缓存后续 50 章")
+                        showToast("已开始后台缓存后续 50 章")
                     } label: {
                         Label("缓存后续 50 章", systemImage: "arrow.down.circle")
                     }
@@ -413,8 +430,6 @@ struct ReaderView: View {
         .padding(.horizontal, 14)
         .padding(.top, 8)
     }
-
-    // MARK: - 功能层 Liquid Glass 底部悬浮 HUD（突出 Apple Books 风格 Aa 排版入口）
 
     private var bottomGlassHUD: some View {
         VStack(spacing: 14) {
@@ -455,7 +470,6 @@ struct ReaderView: View {
                     label: settings.isNightTheme ? "日间" : "夜间"
                 ) {
                     settings.toggleNightMode()
-                    repaginate()
                 }
                 Button {
                     showSettingsSheet = true
@@ -480,10 +494,8 @@ struct ReaderView: View {
     private func hudActionButton(icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 18, weight: .medium))
-                Text(label)
-                    .font(.caption2)
+                Image(systemName: icon).font(.system(size: 18, weight: .medium))
+                Text(label).font(.caption2)
             }
             .frame(maxWidth: .infinity)
         }
@@ -534,7 +546,7 @@ struct ReaderView: View {
         .liquidGlassSurface(variant: .regular, cornerRadius: 22, padding: 0)
     }
 
-    // MARK: - 自动翻页与加载逻辑
+    // MARK: - 后台异步目录加载、正文加载与预排版
 
     private func startAutoPaging() {
         stopAutoPaging()
@@ -565,38 +577,25 @@ struct ReaderView: View {
     }
 
     private func initializeReader() async {
+        let container = modelContext.container
         if !book.isLocal {
-            let actor = BookSourceStoreActor(modelContainer: modelContext.container)
-            bookSource = await actor.fetchFullSource(url: book.origin)
+            let sourceActor = BookSourceStoreActor(modelContainer: container)
+            bookSource = await sourceActor.fetchFullSource(url: book.origin)
         }
 
-        let targetUrl = book.bookUrl
-        let descriptor = FetchDescriptor<BookChapter>(
-            predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl },
-            sortBy: [SortDescriptor(\.index)]
-        )
-        var loaded = (try? modelContext.fetch(descriptor)) ?? []
+        let chapterActor = ChapterStoreActor(modelContainer: container)
+        var loaded = await chapterActor.fetchChapterSummaries(bookUrl: book.bookUrl)
 
         if loaded.isEmpty && !book.isLocal, let source = bookSource {
             isLoading = true
             do {
                 let tocUrl = book.tocUrl.isEmpty ? book.bookUrl : book.tocUrl
                 let parsed = try await WebBookService.shared.fetchChapterList(bookUrl: book.bookUrl, tocUrl: tocUrl, source: source)
-                for ch in parsed {
-                    modelContext.insert(BookChapter(
-                        bookUrl: targetUrl,
-                        url: ch.url,
-                        title: ch.title,
-                        index: ch.index,
-                        isVolume: ch.isVolume,
-                        baseUrl: ch.baseUrl,
-                        updateTime: ch.updateTime
-                    ))
-                }
+                await chapterActor.syncChapters(bookUrl: book.bookUrl, parsed: parsed, preserveCache: true)
                 book.totalChapterNum = parsed.count
                 book.latestChapterTitle = parsed.last?.title
                 try? modelContext.save()
-                loaded = (try? modelContext.fetch(descriptor)) ?? []
+                loaded = await chapterActor.fetchChapterSummaries(bookUrl: book.bookUrl)
             } catch {
                 errorMessage = "目录获取失败：\(error.localizedDescription)"
             }
@@ -623,47 +622,71 @@ struct ReaderView: View {
         currentChapterIndex = index
         let chapter = chapters[index]
         errorMessage = nil
+
+        // 0ms 瞬切：命中预排版内存缓存（且排版配置未变化）
+        if !forceReload,
+           let cached = prefetchedChapterCache[index],
+           cached.signature == settings.layoutSignature {
+            currentRawContent = cached.raw
+            currentPurifiedContent = cached.purified
+            pages = cached.pages
+            applyTargetPageIndex(jumpToLastPage: jumpToLastPage, restoreCharPos: restoreCharPos)
+            updateBookProgress(index: index, title: chapter.title)
+            prefetchNextChapter(after: index)
+            if tts.isSpeaking {
+                tts.startSpeaking(text: currentPurifiedContent, bookTitle: book.name, chapterTitle: chapter.title)
+            }
+            return
+        }
+
         isLoading = true
+        let container = modelContext.container
+        let isLocal = book.isLocal
+        let localURL = book.localFileURL
+        let localExt = book.localExtension
+        let charset = book.charset
+        let bookUrl = book.bookUrl
+        let source = bookSource
+        let nextUrl = chapters.indices.contains(index + 1) ? chapters[index + 1].url : nil
 
         do {
             let text: String
-            if book.isLocal {
-                text = try LocalBookImporter.loadLocalChapterContent(book: book, chapter: chapter)
-            } else if !forceReload, let cached = chapter.cachedContent, !cached.isEmpty {
-                text = cached
-            } else if let source = bookSource {
-                let nextUrl = chapters.indices.contains(index + 1) ? chapters[index + 1].url : nil
-                let fetched = try await WebBookService.shared.fetchChapterContent(
-                    chapterUrl: chapter.url,
-                    baseUrl: chapter.baseUrl,
-                    source: source,
-                    nextChapterUrl: nextUrl
-                )
-                chapter.cachedContent = fetched
-                chapter.isDownloaded = true
-                try? modelContext.save()
-                text = fetched
+            if isLocal {
+                text = try await Task.detached(priority: .userInitiated) {
+                    try LocalBookImporter.loadLocalChapterContent(
+                        localFileURL: localURL,
+                        localExtension: localExt,
+                        charset: charset,
+                        chapter: chapter
+                    )
+                }.value
             } else {
-                throw NSError(domain: "Reader", code: 404, userInfo: [NSLocalizedDescriptionKey: "找不到当前书籍对应的书源，请点击右上角换源"])
+                let chapterActor = ChapterStoreActor(modelContainer: container)
+                if !forceReload, let cached = await chapterActor.fetchCachedContent(bookUrl: bookUrl, chapterIndex: index), !cached.isEmpty {
+                    text = cached
+                } else if let source {
+                    let fetched = try await WebBookService.shared.fetchChapterContent(
+                        chapterUrl: chapter.url,
+                        baseUrl: chapter.baseUrl,
+                        source: source,
+                        nextChapterUrl: nextUrl
+                    )
+                    await chapterActor.saveCachedContent(bookUrl: bookUrl, chapterIndex: index, content: fetched)
+                    if chapters.indices.contains(index) {
+                        chapters[index].isDownloaded = true
+                    }
+                    text = fetched
+                } else {
+                    throw NSError(domain: "Reader", code: 404, userInfo: [NSLocalizedDescriptionKey: "找不到当前书籍对应的书源，请点击右上角换源"])
+                }
             }
 
             currentRawContent = text
-            applyPurifyAndPaginate()
-
-            if jumpToLastPage {
-                currentPageIndex = max(pages.count - 1, 0)
-            } else if let pos = restoreCharPos, pos > 0,
-                      let matchedIdx = pages.firstIndex(where: { NSLocationInRange(pos, $0.charRange) }) {
-                currentPageIndex = matchedIdx
-            } else {
-                currentPageIndex = 0
-            }
-
-            book.durChapterIndex = index
-            book.durChapterTitle = chapter.title
-            book.durChapterTime = Date()
-            book.lastCheckCount = 0
-            try? modelContext.save()
+            let (purified, newPages) = await computePurifiedAndPages(rawText: text, chapterTitle: chapter.title)
+            currentPurifiedContent = purified
+            pages = newPages
+            applyTargetPageIndex(jumpToLastPage: jumpToLastPage, restoreCharPos: restoreCharPos)
+            updateBookProgress(index: index, title: chapter.title)
 
             prefetchNextChapter(after: index)
 
@@ -680,66 +703,162 @@ struct ReaderView: View {
         isLoading = false
     }
 
-    private func prefetchNextChapter(after index: Int) {
-        guard !book.isLocal,
-              chapters.indices.contains(index + 1),
-              let source = bookSource else { return }
-        let nextChap = chapters[index + 1]
-        guard nextChap.cachedContent == nil else { return }
-        let nextUrl = nextChap.url
-        let nextBase = nextChap.baseUrl
-        let afterNextUrl = chapters.indices.contains(index + 2) ? chapters[index + 2].url : nil
+    private func computePurifiedAndPages(rawText: String, chapterTitle: String) async -> (String, [ReaderPage]) {
+        let rules = replaceRules.map { $0.toSnapshot() }
+        let bookName = book.name
+        let bookOrigin = book.origin
+        let useReplace = book.useReplaceRule
+        let convertMode = settings.chineseConvertMode
+        let config = ReaderTypographySnapshot(from: settings)
+        let size = viewportSize
 
-        Task {
-            if let fetched = try? await WebBookService.shared.fetchChapterContent(
-                chapterUrl: nextUrl,
-                baseUrl: nextBase,
-                source: source,
-                nextChapterUrl: afterNextUrl
-            ) {
-                nextChap.cachedContent = fetched
-                nextChap.isDownloaded = true
-                try? modelContext.save()
+        return await Task.detached(priority: .userInitiated) {
+            let purifiedBody = ContentPurifier.purify(
+                rawText,
+                bookName: bookName,
+                bookOrigin: bookOrigin,
+                rules: rules,
+                isTitle: false,
+                useReplaceRule: useReplace,
+                chineseConvertMode: convertMode
+            )
+            let purifiedTitle = ContentPurifier.purify(
+                chapterTitle,
+                bookName: bookName,
+                bookOrigin: bookOrigin,
+                rules: rules,
+                isTitle: true,
+                useReplaceRule: useReplace,
+                chineseConvertMode: convertMode
+            )
+            let computedPages = ReaderPaginator.paginate(
+                chapterTitle: purifiedTitle,
+                bodyText: purifiedBody,
+                viewportSize: size,
+                config: config
+            )
+            return (purifiedBody, computedPages)
+        }.value
+    }
+
+    private func scheduleRepaginate(debounceMs: UInt64) {
+        paginateTask?.cancel()
+        guard !currentRawContent.isEmpty else { return }
+        let raw = currentRawContent
+        let title = currentChapter?.title ?? book.name
+        let anchorCharPos = pages.indices.contains(currentPageIndex) ? pages[currentPageIndex].charRange.location : 0
+
+        paginateTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
+                if Task.isCancelled { return }
+            }
+            let (purified, newPages) = await computePurifiedAndPages(rawText: raw, chapterTitle: title)
+            if Task.isCancelled { return }
+            await MainActor.run {
+                self.currentPurifiedContent = purified
+                self.pages = newPages
+                if anchorCharPos > 0, let matched = newPages.firstIndex(where: { NSLocationInRange(anchorCharPos, $0.charRange) }) {
+                    self.currentPageIndex = matched
+                } else {
+                    self.currentPageIndex = min(max(self.currentPageIndex, 0), max(newPages.count - 1, 0))
+                }
             }
         }
     }
 
-    private func applyPurifyAndPaginate() {
-        let snapshots = replaceRules.map { $0.toSnapshot() }
-        currentPurifiedContent = ContentPurifier.purify(
-            currentRawContent,
-            bookName: book.name,
-            bookOrigin: book.origin,
-            rules: snapshots,
-            isTitle: false,
-            useReplaceRule: book.useReplaceRule,
-            chineseConvertMode: settings.chineseConvertMode
-        )
-        repaginate()
+    /// 后台预加载 + 预排版下一章，让翻到下一章时做到 0ms 零卡顿瞬切
+    private func prefetchNextChapter(after index: Int) {
+        let nextIndex = index + 1
+        guard chapters.indices.contains(nextIndex) else { return }
+        let sig = settings.layoutSignature
+        if let existing = prefetchedChapterCache[nextIndex], existing.signature == sig { return }
+
+        let nextChap = chapters[nextIndex]
+        let container = modelContext.container
+        let isLocal = book.isLocal
+        let localURL = book.localFileURL
+        let localExt = book.localExtension
+        let charset = book.charset
+        let bookUrl = book.bookUrl
+        let source = bookSource
+        let afterNextUrl = chapters.indices.contains(nextIndex + 1) ? chapters[nextIndex + 1].url : nil
+        let rules = replaceRules.map { $0.toSnapshot() }
+        let bookName = book.name
+        let bookOrigin = book.origin
+        let useReplace = book.useReplaceRule
+        let convertMode = settings.chineseConvertMode
+        let config = ReaderTypographySnapshot(from: settings)
+        let size = viewportSize
+
+        Task.detached(priority: .utility) {
+            let rawText: String?
+            if isLocal {
+                rawText = try? LocalBookImporter.loadLocalChapterContent(
+                    localFileURL: localURL,
+                    localExtension: localExt,
+                    charset: charset,
+                    chapter: nextChap
+                )
+            } else {
+                let chapterActor = ChapterStoreActor(modelContainer: container)
+                if let cached = await chapterActor.fetchCachedContent(bookUrl: bookUrl, chapterIndex: nextIndex), !cached.isEmpty {
+                    rawText = cached
+                } else if let source, let fetched = try? await WebBookService.shared.fetchChapterContent(
+                    chapterUrl: nextChap.url,
+                    baseUrl: nextChap.baseUrl,
+                    source: source,
+                    nextChapterUrl: afterNextUrl
+                ) {
+                    await chapterActor.saveCachedContent(bookUrl: bookUrl, chapterIndex: nextIndex, content: fetched)
+                    rawText = fetched
+                } else {
+                    rawText = nil
+                }
+            }
+
+            guard let rawText, !rawText.isEmpty else { return }
+            let purifiedBody = ContentPurifier.purify(
+                rawText, bookName: bookName, bookOrigin: bookOrigin,
+                rules: rules, isTitle: false, useReplaceRule: useReplace, chineseConvertMode: convertMode
+            )
+            let purifiedTitle = ContentPurifier.purify(
+                nextChap.title, bookName: bookName, bookOrigin: bookOrigin,
+                rules: rules, isTitle: true, useReplaceRule: useReplace, chineseConvertMode: convertMode
+            )
+            let prePages = ReaderPaginator.paginate(
+                chapterTitle: purifiedTitle, bodyText: purifiedBody, viewportSize: size, config: config
+            )
+
+            await MainActor.run {
+                if self.prefetchedChapterCache.count > 4 {
+                    self.prefetchedChapterCache.removeAll()
+                }
+                self.prefetchedChapterCache[nextIndex] = (rawText, purifiedBody, prePages, sig)
+                if self.chapters.indices.contains(nextIndex) {
+                    self.chapters[nextIndex].isDownloaded = true
+                }
+            }
+        }
     }
 
-    private func repaginate() {
-        guard !currentPurifiedContent.isEmpty else {
-            pages = []
-            return
+    private func applyTargetPageIndex(jumpToLastPage: Bool, restoreCharPos: Int?) {
+        if jumpToLastPage {
+            currentPageIndex = max(pages.count - 1, 0)
+        } else if let pos = restoreCharPos, pos > 0,
+                  let matchedIdx = pages.firstIndex(where: { NSLocationInRange(pos, $0.charRange) }) {
+            currentPageIndex = matchedIdx
+        } else {
+            currentPageIndex = 0
         }
-        let title = ContentPurifier.purify(
-            currentChapter?.title ?? book.name,
-            bookName: book.name,
-            bookOrigin: book.origin,
-            rules: replaceRules.map { $0.toSnapshot() },
-            isTitle: true,
-            useReplaceRule: book.useReplaceRule,
-            chineseConvertMode: settings.chineseConvertMode
-        )
-        let newPages = ReaderPaginator.paginate(
-            chapterTitle: title,
-            bodyText: currentPurifiedContent,
-            viewportSize: viewportSize,
-            settings: settings
-        )
-        pages = newPages
-        currentPageIndex = min(max(currentPageIndex, 0), max(newPages.count - 1, 0))
+    }
+
+    private func updateBookProgress(index: Int, title: String) {
+        book.durChapterIndex = index
+        book.durChapterTitle = title
+        book.durChapterTime = Date()
+        book.lastCheckCount = 0
+        try? modelContext.save()
     }
 
     private func goPreviousChapter(jumpToLastPage: Bool = false) {
@@ -825,23 +944,17 @@ struct ReaderView: View {
     }
 }
 
-/// 书内全文搜索弹窗
+/// 书内全文搜索弹窗（全后台 ChapterStoreActor 执行检索，绝不阻塞主线程）
 struct BookSearchSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
     let book: Book
-    let chapters: [BookChapter]
     let onJumpToChapter: (Int) -> Void
 
-    struct Hit: Identifiable {
-        let id = UUID()
-        let chapterIndex: Int
-        let chapterTitle: String
-        let snippet: String
-    }
-
     @State private var query: String = ""
-    @State private var hits: [Hit] = []
+    @State private var hits: [BookSearchHit] = []
     @State private var isSearching: Bool = false
+    @State private var searchTask: Task<Void, Never>? = nil
 
     var body: some View {
         NavigationStack {
@@ -849,7 +962,7 @@ struct BookSearchSheet: View {
                 if isSearching {
                     HStack {
                         Spacer()
-                        ProgressView("正在全文检索…")
+                        ProgressView("后台全文检索中…")
                         Spacer()
                     }
                 } else if hits.isEmpty && !query.isEmpty {
@@ -871,6 +984,7 @@ struct BookSearchSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "输入正文关键词后按搜索")
             .onSubmit(of: .search) { runSearch() }
+            .onDisappear { searchTask?.cancel() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
             }
@@ -880,19 +994,33 @@ struct BookSearchSheet: View {
     private func runSearch() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        searchTask?.cancel()
         isSearching = true
         hits = []
-        var found: [Hit] = []
-        for ch in chapters {
-            let text: String? = book.isLocal ? (try? LocalBookImporter.loadLocalChapterContent(book: book, chapter: ch)) : ch.cachedContent
-            guard let body = text, let range = body.range(of: q, options: .caseInsensitive) else { continue }
-            let start = body.index(range.lowerBound, offsetBy: -20, limitedBy: body.startIndex) ?? body.startIndex
-            let end = body.index(range.upperBound, offsetBy: 40, limitedBy: body.endIndex) ?? body.endIndex
-            let snippet = String(body[start..<end]).replacingOccurrences(of: "\n", with: " ")
-            found.append(Hit(chapterIndex: ch.index, chapterTitle: ch.title, snippet: "…\(snippet)…"))
-            if found.count >= 120 { break }
+
+        let container = modelContext.container
+        let bookUrl = book.bookUrl
+        let isLocal = book.isLocal
+        let localURL = book.localFileURL
+        let localExt = book.localExtension
+        let charset = book.charset
+
+        searchTask = Task {
+            let actor = ChapterStoreActor(modelContainer: container)
+            let found = await actor.searchInBook(
+                bookUrl: bookUrl,
+                query: q,
+                isLocal: isLocal,
+                localFileURL: localURL,
+                localExt: localExt,
+                charset: charset
+            )
+            if !Task.isCancelled {
+                await MainActor.run {
+                    self.hits = found
+                    self.isSearching = false
+                }
+            }
         }
-        hits = found
-        isSearching = false
     }
 }

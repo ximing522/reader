@@ -37,7 +37,7 @@ struct SearchBookItem: Identifiable, Hashable, Sendable {
 }
 
 /// 聚合搜索结果（合并同名同作者的多个书源结果，参考安卓开源阅读聚合搜索）
-struct AggregatedSearchBook: Identifiable, Hashable {
+struct AggregatedSearchBook: Identifiable, Hashable, Sendable {
     var id: String { "\(normalizedName)|\(normalizedAuthor)" }
     var normalizedName: String
     var normalizedAuthor: String

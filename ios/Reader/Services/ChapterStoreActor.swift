@@ -1,0 +1,204 @@
+import Foundation
+import SwiftData
+
+/// 轻量章节摘要（不含 cachedContent 正文大文本，确保 5000+ 章目录毫秒级加载与零卡顿滚动）
+struct ChapterSummary: Identifiable, Hashable, Sendable {
+    var id: Int { index }
+    var bookUrl: String
+    var url: String
+    var title: String
+    var index: Int
+    var isVolume: Bool
+    var baseUrl: String
+    var startOffset: Int64
+    var endOffset: Int64
+    var resourcePath: String?
+    var isDownloaded: Bool
+    var updateTime: String?
+}
+
+/// 书内全文搜索命中结果
+struct BookSearchHit: Identifiable, Hashable, Sendable {
+    let id = UUID()
+    let chapterIndex: Int
+    let chapterTitle: String
+    let snippet: String
+}
+
+/// 后台 SwiftData @ModelActor：负责超大目录读写、单章缓存读写、换源目录替换与后台全文检索
+@ModelActor
+actor ChapterStoreActor {
+    /// 后台加载书籍轻量目录摘要（绝不把所有已缓存正文加载到主线程内存）
+    func fetchChapterSummaries(bookUrl: String) -> [ChapterSummary] {
+        let descriptor = FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl },
+            sortBy: [SortDescriptor(\.index)]
+        )
+        let rows = (try? modelContext.fetch(descriptor)) ?? []
+        return rows.map { ch in
+            ChapterSummary(
+                bookUrl: ch.bookUrl,
+                url: ch.url,
+                title: ch.title,
+                index: ch.index,
+                isVolume: ch.isVolume,
+                baseUrl: ch.baseUrl,
+                startOffset: ch.startOffset,
+                endOffset: ch.endOffset,
+                resourcePath: ch.resourcePath,
+                isDownloaded: ch.isDownloaded,
+                updateTime: ch.updateTime
+            )
+        }
+    }
+
+    /// 后台按需读取单章已缓存正文
+    func fetchCachedContent(bookUrl: String, chapterIndex: Int) -> String? {
+        let descriptor = FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
+        )
+        return try? modelContext.fetch(descriptor).first?.cachedContent
+    }
+
+    /// 后台保存单章缓存正文
+    func saveCachedContent(bookUrl: String, chapterIndex: Int, content: String) {
+        let descriptor = FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
+        )
+        if let ch = try? modelContext.fetch(descriptor).first {
+            ch.cachedContent = content
+            ch.isDownloaded = true
+            try? modelContext.save()
+        }
+    }
+
+    /// 后台分批替换整本书章节目录（保留同 URL 已有缓存，支持 5000+ 章零卡顿）
+    func syncChapters(bookUrl: String, parsed: [ParsedChapter], preserveCache: Bool = true) {
+        let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl }
+        ))) ?? []
+
+        var cachedByUrl: [String: String] = [:]
+        if preserveCache {
+            cachedByUrl.reserveCapacity(existing.count)
+            for ch in existing {
+                if let content = ch.cachedContent, !content.isEmpty {
+                    cachedByUrl[ch.url] = content
+                }
+            }
+        }
+
+        for old in existing {
+            modelContext.delete(old)
+        }
+
+        let batchSize = 400
+        for (i, ch) in parsed.enumerated() {
+            let cached = cachedByUrl[ch.url]
+            modelContext.insert(BookChapter(
+                bookUrl: bookUrl,
+                url: ch.url,
+                title: ch.title,
+                index: ch.index,
+                isVolume: ch.isVolume,
+                baseUrl: ch.baseUrl,
+                startOffset: ch.startOffset,
+                endOffset: ch.endOffset,
+                resourcePath: ch.resourcePath,
+                cachedContent: cached,
+                isDownloaded: cached != nil || ch.endOffset > ch.startOffset || ch.resourcePath != nil,
+                updateTime: ch.updateTime
+            ))
+            if (i + 1) % batchSize == 0 {
+                try? modelContext.save()
+            }
+        }
+        try? modelContext.save()
+    }
+
+    /// 后台删除整本书的所有章节记录
+    func deleteChapters(bookUrl: String) {
+        let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl }
+        ))) ?? []
+        for ch in existing { modelContext.delete(ch) }
+        try? modelContext.save()
+    }
+
+    /// 后台清除单本书或全库在线缓存正文
+    func clearCache(bookUrl: String? = nil) -> Int {
+        let rows: [BookChapter]
+        if let bookUrl {
+            rows = (try? modelContext.fetch(FetchDescriptor<BookChapter>(
+                predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl }
+            ))) ?? []
+        } else {
+            rows = (try? modelContext.fetch(FetchDescriptor<BookChapter>())) ?? []
+        }
+        var cleared = 0
+        for ch in rows where ch.cachedContent != nil {
+            ch.cachedContent = nil
+            ch.isDownloaded = false
+            cleared += 1
+        }
+        try? modelContext.save()
+        return cleared
+    }
+
+    /// 后台执行书内全文检索（绝不卡死 UI）
+    func searchInBook(
+        bookUrl: String,
+        query: String,
+        isLocal: Bool,
+        localFileURL: URL?,
+        localExt: String,
+        charset: String?
+    ) -> [BookSearchHit] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return [] }
+
+        let descriptor = FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl },
+            sortBy: [SortDescriptor(\.index)]
+        )
+        let chapters = (try? modelContext.fetch(descriptor)) ?? []
+        var hits: [BookSearchHit] = []
+
+        // 对本地 TXT 一次性读取全文，按偏移扫描，避免重复磁盘读取数千次
+        let fullTxtNSString: NSString?
+        if isLocal && localExt == "txt", let fileURL = localFileURL,
+           let (fullText, _) = try? TxtBookParser.readText(from: fileURL, preferredCharset: charset) {
+            fullTxtNSString = fullText as NSString
+        } else {
+            fullTxtNSString = nil
+        }
+
+        for ch in chapters {
+            if Task.isCancelled { break }
+            let body: String?
+            if isLocal {
+                if let ns = fullTxtNSString {
+                    let s = max(0, min(Int(ch.startOffset), ns.length))
+                    let e = max(s, min(Int(ch.endOffset), ns.length))
+                    body = ns.substring(with: NSRange(location: s, length: e - s))
+                } else if localExt == "epub", let rp = ch.resourcePath {
+                    body = try? EpubBookParser.readChapterContent(bookId: ch.baseUrl, resourcePath: rp)
+                } else if localExt == "pdf", let fileURL = localFileURL {
+                    body = try? PdfBookParser.readChapterContent(pdfURL: fileURL, startPage: Int(ch.startOffset), endPage: Int(ch.endOffset))
+                } else {
+                    body = nil
+                }
+            } else {
+                body = ch.cachedContent
+            }
+
+            guard let text = body, let range = text.range(of: q, options: .caseInsensitive) else { continue }
+            let start = text.index(range.lowerBound, offsetBy: -22, limitedBy: text.startIndex) ?? text.startIndex
+            let end = text.index(range.upperBound, offsetBy: 42, limitedBy: text.endIndex) ?? text.endIndex
+            let snippet = String(text[start..<end]).replacingOccurrences(of: "\n", with: " ")
+            hits.append(BookSearchHit(chapterIndex: ch.index, chapterTitle: ch.title, snippet: "…\(snippet)…"))
+            if hits.count >= 120 { break }
+        }
+        return hits
+    }
+}

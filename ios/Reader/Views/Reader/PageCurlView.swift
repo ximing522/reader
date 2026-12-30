@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`，完整响应上下左右页边距与排版配置签名）
+/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`，支持点击区丝滑动画翻页与手势跟手）
 struct ReaderPageViewController: UIViewControllerRepresentable {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
@@ -35,6 +35,8 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         tap.cancelsTouchesInView = false
         pvc.view.addGestureRecognizer(tap)
 
+        context.coordinator.pageViewController = pvc
+
         if let initialVC = context.coordinator.viewController(at: currentPageIndex) {
             pvc.setViewControllers([initialVC], direction: .forward, animated: false)
         }
@@ -43,6 +45,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
 
     func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.pageViewController = pvc
         pvc.view.backgroundColor = theme.uiBackgroundColor
 
         let safeIndex = min(max(currentPageIndex, 0), max(pages.count - 1, 0))
@@ -54,8 +57,9 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
                 || currentVC.textLength != (pages.indices.contains(safeIndex) ? pages[safeIndex].attributedText.length : 0)
 
             if needsReload, let newVC = context.coordinator.viewController(at: safeIndex) {
+                let sameChapter = currentVC.chapterTitle == newVC.chapterTitle && currentVC.layoutSignature == newVC.layoutSignature
                 let direction: UIPageViewController.NavigationDirection = safeIndex >= currentVC.pageIndex ? .forward : .reverse
-                pvc.setViewControllers([newVC], direction: direction, animated: false)
+                pvc.setViewControllers([newVC], direction: direction, animated: sameChapter && abs(safeIndex - currentVC.pageIndex) == 1)
             }
         } else if let newVC = context.coordinator.viewController(at: safeIndex) {
             pvc.setViewControllers([newVC], direction: .forward, animated: false)
@@ -64,6 +68,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: ReaderPageViewController
+        weak var pageViewController: UIPageViewController?
 
         init(_ parent: ReaderPageViewController) {
             self.parent = parent
@@ -116,11 +121,17 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             let loc = gesture.location(in: view)
             let width = view.bounds.width
             if loc.x < width * 0.30 {
-                if parent.currentPageIndex > 0 { parent.currentPageIndex -= 1 }
-                else { parent.onReachPreviousChapter() }
+                if parent.currentPageIndex > 0 {
+                    parent.currentPageIndex -= 1
+                } else {
+                    parent.onReachPreviousChapter()
+                }
             } else if loc.x > width * 0.70 {
-                if parent.currentPageIndex + 1 < parent.pages.count { parent.currentPageIndex += 1 }
-                else { parent.onReachNextChapter() }
+                if parent.currentPageIndex + 1 < parent.pages.count {
+                    parent.currentPageIndex += 1
+                } else {
+                    parent.onReachNextChapter()
+                }
             } else {
                 parent.onTapCenter()
             }
@@ -128,7 +139,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     }
 }
 
-/// 覆盖翻页原生视图（对齐安卓开源阅读「覆盖」翻页：平滑跟手拖拽 + 书页投影）
+/// 高帧率跟手覆盖翻页视图（支持 1:1 跟手拖拽、甩动速度预测 predictedEndTranslation、动态页面投影与流畅弹簧回弹）
 struct CoverPageTurnView: View {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
@@ -143,63 +154,111 @@ struct CoverPageTurnView: View {
     let onReachNextChapter: () -> Void
 
     @State private var dragOffset: CGFloat = 0
+    @State private var isAnimatingTurn: Bool = false
 
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
+            let progress = min(abs(dragOffset) / width, 1.0)
+
             ZStack {
+                // 底层下一页（左滑跟手露出）
                 if dragOffset < 0, pages.indices.contains(currentPageIndex + 1) {
                     pageBody(pages[currentPageIndex + 1])
                 }
 
+                // 当前页（左滑时 1:1 跟随手指移出并带动态投影）
                 if pages.indices.contains(currentPageIndex) {
                     pageBody(pages[currentPageIndex])
                         .offset(x: dragOffset < 0 ? dragOffset : 0)
-                        .shadow(color: .black.opacity(dragOffset < 0 ? 0.24 : 0), radius: 12, x: 4, y: 0)
+                        .shadow(color: .black.opacity(dragOffset < 0 ? 0.26 * (1 - progress * 0.5) : 0), radius: 14, x: 5, y: 0)
                 }
 
+                // 顶层上一页（右滑时从左侧 1:1 覆盖滑入）
                 if dragOffset > 0, pages.indices.contains(currentPageIndex - 1) {
                     pageBody(pages[currentPageIndex - 1])
                         .offset(x: -width + dragOffset)
-                        .shadow(color: .black.opacity(0.24), radius: 12, x: 4, y: 0)
+                        .shadow(color: .black.opacity(0.26 * (1 - progress * 0.4)), radius: 14, x: 5, y: 0)
                 }
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 12)
-                    .onChanged { value in dragOffset = value.translation.width }
+                DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard !isAnimatingTurn else { return }
+                        let tx = value.translation.width
+                        // 边界轻阻尼，非边界 1:1 丝滑跟手
+                        if tx < 0 && currentPageIndex + 1 >= pages.count {
+                            dragOffset = tx * 0.35
+                        } else if tx > 0 && currentPageIndex == 0 {
+                            dragOffset = tx * 0.35
+                        } else {
+                            dragOffset = tx
+                        }
+                    }
                     .onEnded { value in
-                        let threshold = width * 0.22
-                        if value.translation.width < -threshold {
-                            withAnimation(.easeOut(duration: 0.22)) { dragOffset = -width }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                                dragOffset = 0
-                                if currentPageIndex + 1 < pages.count { currentPageIndex += 1 }
-                                else { onReachNextChapter() }
+                        guard !isAnimatingTurn else { return }
+                        let tx = value.translation.width
+                        let predicted = value.predictedEndTranslation.width
+                        let threshold = width * 0.20
+
+                        if tx < -threshold || predicted < -width * 0.45 {
+                            if currentPageIndex + 1 < pages.count {
+                                animatePageAdvance(to: -width, delta: 1)
+                            } else {
+                                resetDrag()
+                                onReachNextChapter()
                             }
-                        } else if value.translation.width > threshold {
-                            withAnimation(.easeOut(duration: 0.22)) { dragOffset = width }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                                dragOffset = 0
-                                if currentPageIndex > 0 { currentPageIndex -= 1 }
-                                else { onReachPreviousChapter() }
+                        } else if tx > threshold || predicted > width * 0.45 {
+                            if currentPageIndex > 0 {
+                                animatePageAdvance(to: width, delta: -1)
+                            } else {
+                                resetDrag()
+                                onReachPreviousChapter()
                             }
                         } else {
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { dragOffset = 0 }
+                            resetDrag()
                         }
                     }
             )
             .onTapGesture { location in
+                guard !isAnimatingTurn else { return }
                 if location.x < width * 0.30 {
-                    if currentPageIndex > 0 { currentPageIndex -= 1 }
-                    else { onReachPreviousChapter() }
+                    if currentPageIndex > 0 {
+                        dragOffset = 1
+                        animatePageAdvance(to: width, delta: -1)
+                    } else {
+                        onReachPreviousChapter()
+                    }
                 } else if location.x > width * 0.70 {
-                    if currentPageIndex + 1 < pages.count { currentPageIndex += 1 }
-                    else { onReachNextChapter() }
+                    if currentPageIndex + 1 < pages.count {
+                        dragOffset = -1
+                        animatePageAdvance(to: -width, delta: 1)
+                    } else {
+                        onReachNextChapter()
+                    }
                 } else {
                     onTapCenter()
                 }
             }
+        }
+    }
+
+    private func animatePageAdvance(to targetOffset: CGFloat, delta: Int) {
+        isAnimatingTurn = true
+        withAnimation(.easeOut(duration: 0.20)) {
+            dragOffset = targetOffset
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+            currentPageIndex += delta
+            dragOffset = 0
+            isAnimatingTurn = false
+        }
+    }
+
+    private func resetDrag() {
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.86)) {
+            dragOffset = 0
         }
     }
 
@@ -250,7 +309,7 @@ private struct AttributedTextLabel: UIViewRepresentable {
     }
 }
 
-/// 单页渲染控制器（Apple Books 精致纸感眉题、上下左右页边距、底部页码与进度）
+/// 单页渲染控制器
 final class SinglePageContentViewController: UIViewController {
     let pageIndex: Int
     let totalPages: Int

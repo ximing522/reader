@@ -126,6 +126,12 @@ struct SettingsView: View {
                 Button(role: .destructive) { clearAllChapterCache() } label: {
                     Label("清理在线章节缓存", systemImage: "trash")
                 }
+                Button(role: .destructive) {
+                    ImageCacheService.shared.clearDiskCache()
+                    alertMessage = "已清理封面图片内存与磁盘缓存"
+                } label: {
+                    Label("清理封面图片缓存", systemImage: "photo.on.rectangle")
+                }
             }
 
             // 开源协议与版权合规
@@ -203,15 +209,12 @@ struct SettingsView: View {
     }
 
     private func clearAllChapterCache() {
-        let chapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>())) ?? []
-        var cleared = 0
-        for ch in chapters where ch.cachedContent != nil {
-            ch.cachedContent = nil
-            ch.isDownloaded = false
-            cleared += 1
+        let container = modelContext.container
+        Task {
+            let actor = ChapterStoreActor(modelContainer: container)
+            let cleared = await actor.clearCache(bookUrl: nil)
+            alertMessage = "已后台清理 \(cleared) 章离线缓存内容"
         }
-        try? modelContext.save()
-        alertMessage = "已清理 \(cleared) 章离线缓存内容"
     }
 }
 

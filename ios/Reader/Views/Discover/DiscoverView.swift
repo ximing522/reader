@@ -424,31 +424,50 @@ struct DiscoverView: View {
         isSearching = true
         searchProgress = (0, 0)
 
+        let aggregator = SearchResultAggregator(query: q)
+
         searchTask = Task {
             let actor = BookSourceStoreActor(modelContainer: container)
             let sources = await actor.fetchEnabledFullSources()
             await MainActor.run { searchProgress = (0, sources.count) }
 
+            // 后台 250ms 节流刷新 UI，避免数百书源并发回调频繁刷主线程导致滚动掉帧
+            let flushTask = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled else { break }
+                    if let snapshot = await aggregator.consumeIfDirty() {
+                        await MainActor.run {
+                            self.aggregatedResults = snapshot.results
+                            self.searchProgress = snapshot.progress
+                        }
+                    }
+                }
+            }
+
             await WebBookService.shared.searchBooks(
                 keyword: q,
                 sources: sources,
-                maxConcurrent: 8,
+                maxConcurrent: 6,
                 onResult: { items in
                     let filtered = exact ? items.filter {
                         $0.name.localizedCaseInsensitiveContains(q) || $0.author.localizedCaseInsensitiveContains(q)
                     } : items
                     guard !filtered.isEmpty else { return }
-                    Task { @MainActor in
-                        mergeSearchItems(filtered, query: q)
-                    }
+                    Task { await aggregator.merge(filtered) }
                 },
                 onProgress: { done, total in
-                    Task { @MainActor in
-                        searchProgress = (done, total)
-                    }
+                    Task { await aggregator.setProgress(done: done, total: total) }
                 }
             )
-            await MainActor.run { isSearching = false }
+
+            flushTask.cancel()
+            let finalSnapshot = await aggregator.snapshot()
+            await MainActor.run {
+                self.aggregatedResults = finalSnapshot.results
+                self.searchProgress = finalSnapshot.progress
+                self.isSearching = false
+            }
         }
     }
 
@@ -457,31 +476,63 @@ struct DiscoverView: View {
         searchTask = nil
         isSearching = false
     }
+}
 
-    @MainActor
-    private func mergeSearchItems(_ items: [SearchBookItem], query: String) {
+/// 后台搜索结果聚合与排序 Actor（将高频去重与排序移出主线程，配合 250ms 节流推送保证搜索列表 120fps 丝滑）
+private actor SearchResultAggregator {
+    private let lowerQuery: String
+    private var map: [String: AggregatedSearchBook] = [:]
+    private var progress: (Int, Int) = (0, 0)
+    private var dirty: Bool = false
+
+    init(query: String) {
+        self.lowerQuery = query.lowercased()
+    }
+
+    func merge(_ items: [SearchBookItem]) {
         for item in items {
             let normName = item.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let normAuthor = item.author.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let idx = aggregatedResults.firstIndex(where: { $0.normalizedName == normName && ($0.normalizedAuthor == normAuthor || $0.normalizedAuthor.isEmpty || normAuthor.isEmpty) }) {
-                aggregatedResults[idx].merge(item)
+            let key = "\(normName)|\(normAuthor)"
+            if var existing = map[key] {
+                existing.merge(item)
+                map[key] = existing
+            } else if let sameNameKey = map.keys.first(where: { $0.hasPrefix("\(normName)|") && (normAuthor.isEmpty || $0.hasSuffix("|")) }),
+                      var existing = map[sameNameKey] {
+                existing.merge(item)
+                map[sameNameKey] = existing
             } else {
-                aggregatedResults.append(AggregatedSearchBook(
+                map[key] = AggregatedSearchBook(
                     normalizedName: normName,
                     normalizedAuthor: normAuthor,
                     primary: item,
                     sources: [item]
-                ))
+                )
             }
         }
-        let lowerQ = query.lowercased()
-        aggregatedResults.sort { a, b in
-            let aExact = a.normalizedName == lowerQ
-            let bExact = b.normalizedName == lowerQ
+        dirty = true
+    }
+
+    func setProgress(done: Int, total: Int) {
+        progress = (done, total)
+        dirty = true
+    }
+
+    func consumeIfDirty() -> (results: [AggregatedSearchBook], progress: (Int, Int))? {
+        guard dirty else { return nil }
+        dirty = false
+        return snapshot()
+    }
+
+    func snapshot() -> (results: [AggregatedSearchBook], progress: (Int, Int)) {
+        let sorted = map.values.sorted { a, b in
+            let aExact = a.normalizedName == lowerQuery
+            let bExact = b.normalizedName == lowerQuery
             if aExact != bExact { return aExact }
             if a.sourceCount != b.sourceCount { return a.sourceCount > b.sourceCount }
             return a.primary.name < b.primary.name
         }
+        return (sorted, progress)
     }
 }
 

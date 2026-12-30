@@ -11,7 +11,7 @@ struct BookDetailView: View {
     var onStartReading: (() -> Void)? = nil
 
     @State private var bookSource: LegadoBookSource? = nil
-    @State private var chapters: [BookChapter] = []
+    @State private var chapters: [ChapterSummary] = []
     @State private var isLoadingInfo: Bool = false
     @State private var statusMessage: String? = nil
     @State private var showChangeSource: Bool = false
@@ -52,7 +52,7 @@ struct BookDetailView: View {
                 let actor = BookSourceStoreActor(modelContainer: modelContext.container)
                 bookSource = await actor.fetchFullSource(url: book.origin)
             }
-            loadLocalChapters()
+            await loadLocalChapters()
             if !book.isLocal && chapters.isEmpty {
                 await refreshBookInfoAndToc()
             }
@@ -79,8 +79,10 @@ struct BookDetailView: View {
         }
         .sheet(isPresented: $showTxtRuleSheet) {
             TxtReparseSheet(book: book) {
-                loadLocalChapters()
-                statusMessage = "已按新规则重新分章，共 \(chapters.count) 章"
+                Task {
+                    await loadLocalChapters()
+                    statusMessage = "已按新规则重新分章，共 \(chapters.count) 章"
+                }
             }
         }
         .fullScreenCover(isPresented: $openReaderDirectly) {
@@ -291,13 +293,9 @@ struct BookDetailView: View {
         }
     }
 
-    private func loadLocalChapters() {
-        let targetUrl = book.bookUrl
-        let descriptor = FetchDescriptor<BookChapter>(
-            predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl },
-            sortBy: [SortDescriptor(\.index)]
-        )
-        chapters = (try? modelContext.fetch(descriptor)) ?? []
+    private func loadLocalChapters() async {
+        let actor = ChapterStoreActor(modelContainer: modelContext.container)
+        chapters = await actor.fetchChapterSummaries(bookUrl: book.bookUrl)
     }
 
     private func ensureInBookshelf() {
@@ -340,29 +338,12 @@ struct BookDetailView: View {
             book.tocUrl = info.tocUrl
 
             let parsed = try await WebBookService.shared.fetchChapterList(bookUrl: book.bookUrl, tocUrl: info.tocUrl, source: source)
-            let targetUrl = book.bookUrl
-            let old = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
-            let cachedMap = Dictionary(old.map { ($0.url, $0.cachedContent) }, uniquingKeysWith: { a, _ in a })
-            for item in old { modelContext.delete(item) }
-
-            for ch in parsed {
-                let cached = cachedMap[ch.url] ?? nil
-                modelContext.insert(BookChapter(
-                    bookUrl: targetUrl,
-                    url: ch.url,
-                    title: ch.title,
-                    index: ch.index,
-                    isVolume: ch.isVolume,
-                    baseUrl: ch.baseUrl,
-                    cachedContent: cached,
-                    isDownloaded: cached != nil,
-                    updateTime: ch.updateTime
-                ))
-            }
+            let chapterActor = ChapterStoreActor(modelContainer: modelContext.container)
+            await chapterActor.syncChapters(bookUrl: book.bookUrl, parsed: parsed, preserveCache: true)
             book.totalChapterNum = parsed.count
             book.latestChapterTitle = parsed.last?.title ?? info.latestChapterTitle
             try? modelContext.save()
-            loadLocalChapters()
+            await loadLocalChapters()
             statusMessage = "已更新，共 \(parsed.count) 章"
         } catch {
             statusMessage = "加载失败：\(error.localizedDescription)"
@@ -373,23 +354,26 @@ struct BookDetailView: View {
         guard let source = bookSource else { return }
         ensureInBookshelf()
         BookCacheManager.shared.downloadChapters(
-            book: book,
+            bookUrl: book.bookUrl,
+            bookName: book.name,
             chapters: chapters,
             source: source,
             fromIndex: book.durChapterIndex,
             count: count,
-            modelContext: modelContext
+            modelContainer: modelContext.container
         )
         statusMessage = "已开始后台离线缓存"
     }
 
     private func clearBookCache() {
-        for ch in chapters {
-            ch.cachedContent = nil
-            ch.isDownloaded = false
+        let container = modelContext.container
+        let bookUrl = book.bookUrl
+        Task {
+            let actor = ChapterStoreActor(modelContainer: container)
+            _ = await actor.clearCache(bookUrl: bookUrl)
+            await loadLocalChapters()
+            statusMessage = "已清除本书缓存"
         }
-        try? modelContext.save()
-        statusMessage = "已清除本书缓存"
     }
 }
 
@@ -457,33 +441,29 @@ struct TxtReparseSheet: View {
             errorMsg = "本地文件不存在"
             return
         }
-        do {
-            let preferred = (selectedCharset == "自动识别") ? nil : selectedCharset
-            let (text, detected) = try TxtBookParser.readText(from: fileURL, preferredCharset: preferred)
-            let parsed = TxtBookParser.parseChapters(bookUrl: book.bookUrl, text: text, customPattern: pattern.isEmpty ? nil : pattern)
-            let targetUrl = book.bookUrl
-            let old = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
-            for item in old { modelContext.delete(item) }
-            for ch in parsed {
-                modelContext.insert(BookChapter(
-                    bookUrl: targetUrl,
-                    url: ch.url,
-                    title: ch.title,
-                    index: ch.index,
-                    startOffset: ch.startOffset,
-                    endOffset: ch.endOffset,
-                    isDownloaded: true
-                ))
+        let preferred = (selectedCharset == "自动识别") ? nil : selectedCharset
+        let container = modelContext.container
+        let targetUrl = book.bookUrl
+        Task {
+            do {
+                let (parsed, detected) = try await Task.detached(priority: .userInitiated) { () -> ([ParsedChapter], String) in
+                    let (text, det) = try TxtBookParser.readText(from: fileURL, preferredCharset: preferred)
+                    let chs = TxtBookParser.parseChapters(bookUrl: targetUrl, text: text, customPattern: pattern.isEmpty ? nil : pattern)
+                    return (chs, det)
+                }.value
+
+                let chapterActor = ChapterStoreActor(modelContainer: container)
+                await chapterActor.syncChapters(bookUrl: targetUrl, parsed: parsed, preserveCache: false)
+                book.charset = detected
+                book.totalChapterNum = parsed.count
+                book.latestChapterTitle = parsed.last?.title
+                book.durChapterIndex = min(book.durChapterIndex, max(parsed.count - 1, 0))
+                try? modelContext.save()
+                onReparsed()
+                dismiss()
+            } catch {
+                errorMsg = "重新解析失败：\(error.localizedDescription)"
             }
-            book.charset = detected
-            book.totalChapterNum = parsed.count
-            book.latestChapterTitle = parsed.last?.title
-            book.durChapterIndex = min(book.durChapterIndex, max(parsed.count - 1, 0))
-            try modelContext.save()
-            onReparsed()
-            dismiss()
-        } catch {
-            errorMsg = "重新解析失败：\(error.localizedDescription)"
         }
     }
 }

@@ -2,7 +2,7 @@ import Foundation
 import SwiftData
 import Observation
 
-/// 批量章节离线缓存服务（支持后台限流并发下载、进度追踪与取消）
+/// 批量章节离线缓存服务（全后台限流并发下载 + 后台 ChapterStoreActor 落库，绝不阻塞主线程滚动与翻页）
 @Observable
 @MainActor
 final class BookCacheManager {
@@ -23,12 +23,13 @@ final class BookCacheManager {
     }
 
     func downloadChapters(
-        book: Book,
-        chapters: [BookChapter],
+        bookUrl: String,
+        bookName: String,
+        chapters: [ChapterSummary],
         source: LegadoBookSource,
         fromIndex: Int,
         count: Int?,
-        modelContext: ModelContext
+        modelContainer: ModelContainer
     ) {
         cancel()
         let sorted = chapters.sorted { $0.index < $1.index }
@@ -38,7 +39,7 @@ final class BookCacheManager {
         guard !slice.isEmpty else { return }
 
         isDownloading = true
-        downloadingBookName = book.name
+        downloadingBookName = bookName
         completedCount = 0
         totalCount = slice.count
 
@@ -47,30 +48,25 @@ final class BookCacheManager {
             return (ch.index, ch.url, ch.baseUrl, next)
         }
 
-        currentTask = Task {
+        currentTask = Task.detached(priority: .utility) {
+            let store = ChapterStoreActor(modelContainer: modelContainer)
             for item in tasksPayload {
                 if Task.isCancelled { break }
-                do {
-                    let content = try await WebBookService.shared.fetchChapterContent(
-                        chapterUrl: item.url,
-                        baseUrl: item.baseUrl,
-                        source: source,
-                        nextChapterUrl: item.nextUrl
-                    )
-                    if let target = slice.first(where: { $0.index == item.chapterIndex }) {
-                        target.cachedContent = content
-                        target.isDownloaded = true
-                    }
-                    completedCount += 1
-                    if completedCount % 5 == 0 {
-                        try? modelContext.save()
-                    }
-                } catch {
-                    completedCount += 1
+                if let content = try? await WebBookService.shared.fetchChapterContent(
+                    chapterUrl: item.url,
+                    baseUrl: item.baseUrl,
+                    source: source,
+                    nextChapterUrl: item.nextUrl
+                ) {
+                    await store.saveCachedContent(bookUrl: bookUrl, chapterIndex: item.chapterIndex, content: content)
+                }
+                await MainActor.run {
+                    self.completedCount += 1
                 }
             }
-            try? modelContext.save()
-            isDownloading = false
+            await MainActor.run {
+                self.isDownloading = false
+            }
         }
     }
 }

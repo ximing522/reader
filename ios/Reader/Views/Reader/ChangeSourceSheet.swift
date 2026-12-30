@@ -142,8 +142,9 @@ struct ChangeSourceSheet: View {
             let oldTitle = book.durChapterTitle ?? ""
             let oldIndex = book.durChapterIndex
 
-            let oldChapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == oldBookUrl }))) ?? []
-            for ch in oldChapters { modelContext.delete(ch) }
+            let chapterActor = ChapterStoreActor(modelContainer: modelContext.container)
+            await chapterActor.deleteChapters(bookUrl: oldBookUrl)
+            await chapterActor.syncChapters(bookUrl: target.bookUrl, parsed: newChapters, preserveCache: false)
 
             book.bookUrl = target.bookUrl
             book.tocUrl = info.tocUrl
@@ -153,18 +154,6 @@ struct ChangeSourceSheet: View {
             book.latestChapterTitle = newChapters.last?.title ?? target.latestChapterTitle
             if let cover = info.coverUrl ?? target.coverUrl, (book.coverUrl?.isEmpty ?? true) {
                 book.coverUrl = cover
-            }
-
-            for ch in newChapters {
-                modelContext.insert(BookChapter(
-                    bookUrl: target.bookUrl,
-                    url: ch.url,
-                    title: ch.title,
-                    index: ch.index,
-                    isVolume: ch.isVolume,
-                    baseUrl: ch.baseUrl,
-                    updateTime: ch.updateTime
-                ))
             }
 
             if !oldTitle.isEmpty, let matched = newChapters.first(where: { $0.title.contains(oldTitle) || oldTitle.contains($0.title) }) {

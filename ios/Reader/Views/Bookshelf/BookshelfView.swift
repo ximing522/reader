@@ -13,6 +13,7 @@ struct BookshelfView: View {
     @State private var searchText: String = ""
     @State private var isRefreshing: Bool = false
     @State private var refreshProgress: String = ""
+    @State private var isImportingLocal: Bool = false
 
     @State private var isBatchManaging: Bool = false
     @State private var selectedBookUrls: Set<String> = []
@@ -67,10 +68,10 @@ struct BookshelfView: View {
             NeutralPageBackground()
 
             VStack(spacing: 0) {
-                if isRefreshing {
+                if isRefreshing || isImportingLocal {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.8)
-                        Text(refreshProgress.isEmpty ? "正在更新书架目录…" : refreshProgress)
+                        Text(isImportingLocal ? "正在后台解析导入本地书籍…" : (refreshProgress.isEmpty ? "正在更新书架目录…" : refreshProgress))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -231,20 +232,28 @@ struct BookshelfView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                var successCount = 0
-                var lastErr: String?
-                for url in urls {
-                    do {
-                        _ = try LocalBookImporter.importBook(from: url, modelContext: modelContext)
-                        successCount += 1
-                    } catch {
-                        lastErr = error.localizedDescription
+                Task {
+                    isImportingLocal = true
+                    defer { isImportingLocal = false }
+                    var successCount = 0
+                    var lastErr: String?
+                    for url in urls {
+                        do {
+                            _ = try await LocalBookImporter.importBookAsync(
+                                from: url,
+                                modelContainer: modelContext.container,
+                                mainContext: modelContext
+                            )
+                            successCount += 1
+                        } catch {
+                            lastErr = error.localizedDescription
+                        }
                     }
-                }
-                if successCount > 0 {
-                    alertMessage = "成功导入 \(successCount) 本本地书籍"
-                } else if let lastErr {
-                    alertMessage = "导入失败：\(lastErr)"
+                    if successCount > 0 {
+                        alertMessage = "成功在后台导入 \(successCount) 本本地书籍"
+                    } else if let lastErr {
+                        alertMessage = "导入失败：\(lastErr)"
+                    }
                 }
             case .failure(let err):
                 alertMessage = "选择文件失败：\(err.localizedDescription)"
@@ -670,7 +679,8 @@ struct BookshelfView: View {
                 guard !chapters.isEmpty else { continue }
 
                 let oldCount = book.totalChapterNum
-                syncChapters(chapters, for: book)
+                let chapterActor = ChapterStoreActor(modelContainer: modelContext.container)
+                await chapterActor.syncChapters(bookUrl: book.bookUrl, parsed: chapters, preserveCache: true)
                 book.totalChapterNum = chapters.count
                 book.latestChapterTitle = chapters.last?.title
                 book.lastCheckTime = Date()
@@ -683,28 +693,6 @@ struct BookshelfView: View {
             }
         }
         try? modelContext.save()
-    }
-
-    private func syncChapters(_ parsed: [ParsedChapter], for book: Book) {
-        let targetUrl = book.bookUrl
-        let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
-        let cachedByUrl = Dictionary(existing.map { ($0.url, $0.cachedContent) }, uniquingKeysWith: { first, _ in first })
-
-        for old in existing { modelContext.delete(old) }
-        for ch in parsed {
-            let cached = cachedByUrl[ch.url] ?? nil
-            modelContext.insert(BookChapter(
-                bookUrl: targetUrl,
-                url: ch.url,
-                title: ch.title,
-                index: ch.index,
-                isVolume: ch.isVolume,
-                baseUrl: ch.baseUrl,
-                cachedContent: cached,
-                isDownloaded: cached != nil,
-                updateTime: ch.updateTime
-            ))
-        }
     }
 
     private func addBookByURL(_ urlString: String) async {
@@ -730,6 +718,9 @@ struct BookshelfView: View {
         do {
             let info = try await WebBookService.shared.fetchBookInfo(bookUrl: urlString, source: source)
             let chapters = try await WebBookService.shared.fetchChapterList(bookUrl: urlString, tocUrl: info.tocUrl, source: source)
+            let chapterActor = ChapterStoreActor(modelContainer: modelContext.container)
+            await chapterActor.syncChapters(bookUrl: urlString, parsed: chapters, preserveCache: false)
+
             let book = Book(
                 bookUrl: urlString,
                 tocUrl: info.tocUrl,
@@ -745,9 +736,6 @@ struct BookshelfView: View {
                 wordCount: info.wordCount
             )
             modelContext.insert(book)
-            for ch in chapters {
-                modelContext.insert(BookChapter(bookUrl: book.bookUrl, url: ch.url, title: ch.title, index: ch.index, isVolume: ch.isVolume, baseUrl: ch.baseUrl))
-            }
             try modelContext.save()
             alertMessage = "已成功添加《\(book.name)》"
         } catch {
@@ -757,13 +745,16 @@ struct BookshelfView: View {
 
     private func deleteBook(_ book: Book) {
         let targetUrl = book.bookUrl
-        let chapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
-        for ch in chapters { modelContext.delete(ch) }
+        let container = modelContext.container
         if book.isLocal, let fileURL = book.localFileURL {
             try? FileManager.default.removeItem(at: fileURL)
         }
         modelContext.delete(book)
         try? modelContext.save()
+        Task.detached(priority: .utility) {
+            let chapterActor = ChapterStoreActor(modelContainer: container)
+            await chapterActor.deleteChapters(bookUrl: targetUrl)
+        }
     }
 }
 

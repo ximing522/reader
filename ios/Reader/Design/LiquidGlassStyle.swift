@@ -240,35 +240,24 @@ struct HIGSectionHeader: View {
     }
 }
 
-/// Apple Books 质感立体书籍封面（带左侧真实书脊折痕高光与柔和落地阴影）
+/// Apple Books 质感立体书籍封面（接入 ImageCacheService 二级缓存与后台降采样解码，零闪烁、120fps 顺滑滚动）
 struct BookCoverView: View {
     let coverUrl: String?
     let title: String
     let author: String
     var cornerRadius: CGFloat = 8
 
+    @State private var loadedImage: UIImage?
+
     var body: some View {
+        let syncImage = loadedImage ?? (coverUrl.flatMap { ImageCacheService.shared.memoryCachedImage(for: $0) })
+
         ZStack(alignment: .leading) {
             Group {
-                if let coverUrl, !coverUrl.isEmpty {
-                    if coverUrl.hasPrefix("http://") || coverUrl.hasPrefix("https://"),
-                       let url = URL(string: coverUrl) {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image.resizable().scaledToFill()
-                            default:
-                                placeholderCover
-                            }
-                        }
-                    } else if FileManager.default.fileExists(atPath: coverUrl),
-                              let uiImage = UIImage(contentsOfFile: coverUrl) {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        placeholderCover
-                    }
+                if let uiImage = syncImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
                 } else {
                     placeholderCover
                 }
@@ -278,14 +267,14 @@ struct BookCoverView: View {
             LinearGradient(
                 colors: [
                     .black.opacity(0.18),
-                    .white.opacity(0.20),
+                    .white.opacity(0.18),
                     .black.opacity(0.08),
                     .clear
                 ],
                 startPoint: .leading,
                 endPoint: .trailing
             )
-            .frame(width: 9)
+            .frame(width: 8)
             .allowsHitTesting(false)
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -293,8 +282,18 @@ struct BookCoverView: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
         }
-        .shadow(color: .black.opacity(0.16), radius: 8, x: 0, y: 4)
-        .shadow(color: .black.opacity(0.06), radius: 2, x: 0, y: 1)
+        .shadow(color: .black.opacity(0.15), radius: 5, x: 0, y: 3)
+        .task(id: coverUrl) {
+            guard let url = coverUrl, !url.isEmpty else {
+                loadedImage = nil
+                return
+            }
+            if let mem = ImageCacheService.shared.memoryCachedImage(for: url) {
+                loadedImage = mem
+                return
+            }
+            loadedImage = await ImageCacheService.shared.loadImage(source: url, maxPixelSize: 320)
+        }
     }
 
     private var placeholderCover: some View {

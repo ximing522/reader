@@ -103,11 +103,14 @@ struct ReaderApp: App {
                 importAlertMessage = "备份恢复失败：\(error.localizedDescription)"
             }
         } else if ["txt", "epub", "pdf"].contains(ext) {
-            do {
-                let book = try LocalBookImporter.importBook(from: url, modelContext: context)
-                importAlertMessage = "已将《\(book.name)》导入书架（共 \(book.totalChapterNum) 章）"
-            } catch {
-                importAlertMessage = "书籍导入失败：\(error.localizedDescription)"
+            let container = modelContainer
+            Task {
+                do {
+                    let book = try await LocalBookImporter.importBookAsync(from: url, modelContainer: container, mainContext: context)
+                    importAlertMessage = "已将《\(book.name)》导入书架（共 \(book.totalChapterNum) 章）"
+                } catch {
+                    importAlertMessage = "书籍导入失败：\(error.localizedDescription)"
+                }
             }
         }
     }

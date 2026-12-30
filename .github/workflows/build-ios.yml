@@ -23,7 +23,7 @@ on:
 jobs:
   build-ipa:
     name: Build Unsigned iOS IPA (iOS 17+)
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository

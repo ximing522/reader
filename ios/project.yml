@@ -35,8 +35,7 @@ targets:
       - path: Reader
         excludes:
           - "**/.DS_Store"
-    resources:
-      - path: Reader/Resources/Assets.xcassets
+          - "Resources/Info.plist"
     info:
       path: Reader/Resources/Info.plist
       properties:

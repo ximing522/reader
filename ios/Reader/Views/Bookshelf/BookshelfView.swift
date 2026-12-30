@@ -510,7 +510,7 @@ struct BookshelfView: View {
 
     private func syncChapters(_ parsed: [ParsedChapter], for book: Book) {
         let targetUrl = book.bookUrl
-        let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate { $0.bookUrl == targetUrl }))) ?? []
+        let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
         let cachedByUrl = Dictionary(existing.map { ($0.url, $0.cachedContent) }, uniquingKeysWith: { first, _ in first })
 
         for old in existing {
@@ -581,7 +581,7 @@ struct BookshelfView: View {
 
     private func deleteBook(_ book: Book) {
         let targetUrl = book.bookUrl
-        let chapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate { $0.bookUrl == targetUrl }))) ?? []
+        let chapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
         for ch in chapters { modelContext.delete(ch) }
         if book.isLocal, let fileURL = book.localFileURL {
             try? FileManager.default.removeItem(at: fileURL)

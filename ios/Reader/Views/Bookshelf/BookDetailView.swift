@@ -270,7 +270,7 @@ struct BookDetailView: View {
     private func loadLocalChapters() {
         let targetUrl = book.bookUrl
         let descriptor = FetchDescriptor<BookChapter>(
-            predicate: #Predicate { $0.bookUrl == targetUrl },
+            predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl },
             sortBy: [SortDescriptor(\.index)]
         )
         chapters = (try? modelContext.fetch(descriptor)) ?? []
@@ -317,7 +317,7 @@ struct BookDetailView: View {
 
             let parsed = try await WebBookService.shared.fetchChapterList(bookUrl: book.bookUrl, tocUrl: info.tocUrl, source: source)
             let targetUrl = book.bookUrl
-            let old = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate { $0.bookUrl == targetUrl }))) ?? []
+            let old = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
             let cachedMap = Dictionary(old.map { ($0.url, $0.cachedContent) }, uniquingKeysWith: { a, _ in a })
             for item in old { modelContext.delete(item) }
 

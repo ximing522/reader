@@ -145,7 +145,7 @@ struct ChangeSourceSheet: View {
             let oldIndex = book.durChapterIndex
 
             // 删除旧章节
-            let oldChapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate { $0.bookUrl == oldBookUrl }))) ?? []
+            let oldChapters = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == oldBookUrl }))) ?? []
             for ch in oldChapters { modelContext.delete(ch) }
 
             // 更新书源与 URL

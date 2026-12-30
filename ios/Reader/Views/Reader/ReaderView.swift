@@ -451,7 +451,7 @@ struct ReaderView: View {
     private func initializeReader() async {
         let targetUrl = book.bookUrl
         let descriptor = FetchDescriptor<BookChapter>(
-            predicate: #Predicate { $0.bookUrl == targetUrl },
+            predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl },
             sortBy: [SortDescriptor(\.index)]
         )
         var loaded = (try? modelContext.fetch(descriptor)) ?? []

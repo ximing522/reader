@@ -223,7 +223,7 @@ struct ReplaceRuleListView: View {
         for p in presets where !existingNames.contains(p.name) {
             modelContext.insert(ReplaceRuleRecord(
                 name: p.name,
-                group: "预置去广告",
+                groupName: "预置去广告",
                 pattern: p.pattern,
                 replacement: p.replacement,
                 scope: "",

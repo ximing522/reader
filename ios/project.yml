@@ -104,6 +104,8 @@ targets:
       - target: Reader
     settings:
       base:
+        PRODUCT_NAME: "ReaderTests"
+        PRODUCT_MODULE_NAME: "ReaderTests"
         PRODUCT_BUNDLE_IDENTIFIER: com.ximing522.reader.tests
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Reader.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Reader"
         BUNDLE_LOADER: "$(TEST_HOST)"

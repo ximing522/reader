@@ -1,0 +1,262 @@
+import SwiftUI
+import SwiftData
+import UIKit
+
+/// 替换净化规则管理界面（对齐安卓开源阅读替换净化：支持正则、作用域、标题/正文生效、剪贴板导入导出与实时测试）
+struct ReplaceRuleListView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \ReplaceRuleRecord.sortOrder) private var rules: [ReplaceRuleRecord]
+
+    @State private var showEditor: Bool = false
+    @State private var editingRule: ReplaceRuleRecord? = nil
+    @State private var alertMessage: String? = nil
+
+    var body: some View {
+        ZStack {
+            LiquidAmbientBackground()
+
+            if rules.isEmpty {
+                VStack(spacing: 14) {
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 46))
+                        .foregroundStyle(Color.accentColor)
+                    Text("暂无替换净化规则")
+                        .font(.headline)
+                    Text("可添加正则或文本规则过滤网页广告、乱码与错别字，兼容安卓阅读 3.0 替换规则 JSON。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 36)
+                    Button("新建规则") {
+                        editingRule = nil
+                        showEditor = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                List {
+                    ForEach(rules) { rule in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(rule.name)
+                                        .font(.subheadline.weight(.semibold))
+                                    if rule.isRegex {
+                                        Text("正则")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Color.purple.opacity(0.16), in: Capsule())
+                                            .foregroundStyle(.purple)
+                                    }
+                                }
+                                Text(rule.pattern)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                if !rule.scope.isEmpty {
+                                    Text("作用域：\(rule.scope)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                editingRule = rule
+                                showEditor = true
+                            }
+
+                            Spacer()
+
+                            Toggle("", isOn: Binding(
+                                get: { rule.isEnabled },
+                                set: { rule.isEnabled = $0; try? modelContext.save() }
+                            ))
+                            .labelsHidden()
+                        }
+                        .listRowBackground(Color.clear)
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets { modelContext.delete(rules[idx]) }
+                        try? modelContext.save()
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+        }
+        .navigationTitle("替换净化 (\(rules.count))")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        editingRule = nil
+                        showEditor = true
+                    } label: {
+                        Label("新建规则", systemImage: "plus")
+                    }
+                    Button {
+                        importFromClipboard()
+                    } label: {
+                        Label("剪贴板导入 JSON", systemImage: "doc.on.clipboard")
+                    }
+                    Button {
+                        exportToClipboard()
+                    } label: {
+                        Label("复制全部规则 JSON", systemImage: "square.and.arrow.up")
+                    }
+                } label: {
+                    Image(systemName: "plus.circle")
+                }
+            }
+        }
+        .sheet(isPresented: $showEditor) {
+            NavigationStack {
+                ReplaceRuleEditorSheet(existing: editingRule)
+            }
+        }
+        .alert("替换规则", isPresented: Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )) {
+            Button("确定", role: .cancel) {}
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    private func importFromClipboard() {
+        guard let text = UIPasteboard.general.string, let data = text.data(using: .utf8) else {
+            alertMessage = "剪贴板为空"
+            return
+        }
+        if let list = try? JSONDecoder().decode([LegadoReplaceRuleDTO].self, from: data) {
+            for dto in list { modelContext.insert(dto.toRecord()) }
+            try? modelContext.save()
+            alertMessage = "成功导入 \(list.count) 条替换规则"
+        } else if let single = try? JSONDecoder().decode(LegadoReplaceRuleDTO.self, from: data) {
+            modelContext.insert(single.toRecord())
+            try? modelContext.save()
+            alertMessage = "成功导入 1 条替换规则"
+        } else {
+            alertMessage = "JSON 格式无效"
+        }
+    }
+
+    private func exportToClipboard() {
+        let dtos = rules.map { LegadoReplaceRuleDTO(from: $0) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        if let data = try? encoder.encode(dtos), let str = String(data: data, encoding: .utf8) {
+            UIPasteboard.general.string = str
+            alertMessage = "已复制 \(dtos.count) 条替换规则到剪贴板"
+        }
+    }
+}
+
+struct ReplaceRuleEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+
+    let existing: ReplaceRuleRecord?
+
+    @State private var name: String = ""
+    @State private var groupName: String = ""
+    @State private var pattern: String = ""
+    @State private var replacement: String = ""
+    @State private var scope: String = ""
+    @State private var isRegex: Bool = true
+    @State private var scopeContent: Bool = true
+    @State private var scopeTitle: Bool = false
+    @State private var testInput: String = ""
+
+    private var testOutput: String {
+        guard !testInput.isEmpty, !pattern.isEmpty else { return "" }
+        let snap = ReplaceRuleSnapshot(
+            name: name, pattern: pattern, replacement: replacement, scope: "",
+            isEnabled: true, isRegex: isRegex, scopeTitle: true, scopeContent: true
+        )
+        return ContentPurifier.purify(testInput, bookName: "", bookOrigin: "", rules: [snap])
+    }
+
+    var body: some View {
+        Form {
+            Section("规则定义") {
+                TextField("规则名称（如：去除广告网址）", text: $name)
+                TextField("分组（可选）", text: $groupName)
+                TextField("匹配内容 / 正则表达式", text: $pattern)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("替换为（留空表示删除）", text: $replacement)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("作用域（书名或书源，逗号分隔，留空全局）", text: $scope)
+                    .textInputAutocapitalization(.never)
+            }
+
+            Section("选项") {
+                Toggle("使用正则表达式", isOn: $isRegex)
+                Toggle("作用于正文", isOn: $scopeContent)
+                Toggle("作用于章节标题", isOn: $scopeTitle)
+            }
+
+            Section("即时测试") {
+                TextField("输入样本文本测试替换效果", text: $testInput)
+                if !testOutput.isEmpty {
+                    Text(testOutput)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle(existing == nil ? "新建替换规则" : "编辑替换规则")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if let r = existing {
+                name = r.name
+                groupName = r.groupName
+                pattern = r.pattern
+                replacement = r.replacement
+                scope = r.scope
+                isRegex = r.isRegex
+                scopeContent = r.scopeContent
+                scopeTitle = r.scopeTitle
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("保存") {
+                    guard !pattern.isEmpty else { return }
+                    if let r = existing {
+                        r.name = name.isEmpty ? pattern : name
+                        r.groupName = groupName
+                        r.pattern = pattern
+                        r.replacement = replacement
+                        r.scope = scope
+                        r.isRegex = isRegex
+                        r.scopeContent = scopeContent
+                        r.scopeTitle = scopeTitle
+                    } else {
+                        modelContext.insert(ReplaceRuleRecord(
+                            name: name.isEmpty ? pattern : name,
+                            groupName: groupName,
+                            pattern: pattern,
+                            replacement: replacement,
+                            scope: scope,
+                            isEnabled: true,
+                            isRegex: isRegex,
+                            scopeTitle: scopeTitle,
+                            scopeContent: scopeContent
+                        ))
+                    }
+                    try? modelContext.save()
+                    dismiss()
+                }
+                .disabled(pattern.isEmpty)
+            }
+        }
+    }
+}

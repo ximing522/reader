@@ -199,22 +199,60 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         pvc.view.backgroundColor = theme.uiBackgroundColor
 
         let safeIndex = min(max(currentPageIndex, 0), max(pages.count - 1, 0))
+        guard pages.indices.contains(safeIndex) else { return }
+        let targetPage = pages[safeIndex]
+
         if let currentVC = pvc.viewControllers?.first as? SinglePageContentViewController {
-            let needsReload = currentVC.chapterIndex != chapterIndex
+            let pageContentChanged = currentVC.pageRenderToken != targetPage.renderToken
+                || currentVC.appliedTheme != theme
+                || currentVC.appliedChrome != chrome
+            let positionChanged = currentVC.chapterIndex != chapterIndex
                 || currentVC.pageIndex != safeIndex
                 || currentVC.totalPages != pages.count
-                || currentVC.layoutSignature != layoutSignature
-                || currentVC.chapterTitle != (pages.indices.contains(safeIndex) ? pages[safeIndex].chapterTitle : "")
-                || currentVC.textLength != (pages.indices.contains(safeIndex) ? pages[safeIndex].attributedText.length : 0)
 
-            if needsReload, let newVC = context.coordinator.viewController(at: safeIndex) {
-                let sameChapter = currentVC.chapterIndex == newVC.chapterIndex && currentVC.layoutSignature == newVC.layoutSignature
-                let direction: UIPageViewController.NavigationDirection = safeIndex >= currentVC.pageIndex ? .forward : .reverse
-                pvc.setViewControllers(
-                    [newVC],
-                    direction: direction,
-                    animated: sameChapter && abs(safeIndex - currentVC.pageIndex) == 1
-                )
+            if pageContentChanged || positionChanged,
+               let newVC = context.coordinator.viewController(at: safeIndex) {
+                let chapterDelta = newVC.chapterIndex - currentVC.chapterIndex
+                let isInPlaceTypographyUpdate = (chapterDelta == 0) && pageContentChanged
+                let isAdjacentPageInSameChapter = (chapterDelta == 0) && !pageContentChanged && abs(safeIndex - currentVC.pageIndex) == 1
+                let isAdjacentChapterSwitch = abs(chapterDelta) == 1
+                let isLongChapterJump = abs(chapterDelta) > 1
+
+                if isInPlaceTypographyUpdate {
+                    // 排版/主题/边距即时更新：直接替换控制器，零延迟零动画拖影，确保拖动滑块所见即所得
+                    pvc.setViewControllers([newVC], direction: .forward, animated: false)
+                } else if isAdjacentChapterSwitch || isAdjacentPageInSameChapter {
+                    let direction: UIPageViewController.NavigationDirection
+                    if isAdjacentChapterSwitch {
+                        direction = chapterDelta > 0 ? .forward : .reverse
+                    } else {
+                        direction = safeIndex >= currentVC.pageIndex ? .forward : .reverse
+                    }
+                    let shouldAnimate = !context.coordinator.isAnimatingTransition
+                    if shouldAnimate {
+                        context.coordinator.isAnimatingTransition = true
+                        pvc.setViewControllers([newVC], direction: direction, animated: true) { _ in
+                            context.coordinator.isAnimatingTransition = false
+                        }
+                        // 兜底重置，防止极快连点或中断手势时 UIKit 未回调 completion 导致锁死动画标记
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                            context.coordinator.isAnimatingTransition = false
+                        }
+                    } else {
+                        pvc.setViewControllers([newVC], direction: direction, animated: false)
+                    }
+                } else if isLongChapterJump {
+                    // 目录/进度条跨多章跳转：轻柔交叉淡入过渡，杜绝硬切闪烁
+                    UIView.transition(
+                        with: pvc.view,
+                        duration: 0.16,
+                        options: [.transitionCrossDissolve, .allowUserInteraction]
+                    ) {
+                        pvc.setViewControllers([newVC], direction: .forward, animated: false)
+                    }
+                } else {
+                    pvc.setViewControllers([newVC], direction: .forward, animated: false)
+                }
             } else {
                 // 听读同步高亮局部原地刷新，不重建控制器
                 currentVC.updateTTSHighlight(activeTTSParagraph)
@@ -227,6 +265,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate, UIGestureRecognizerDelegate {
         var parent: ReaderPageViewController
         weak var pageViewController: UIPageViewController?
+        var isAnimatingTransition: Bool = false
         private var lastEdgeChapterSwitchAt: Date = .distantPast
 
         init(_ parent: ReaderPageViewController) {
@@ -279,7 +318,11 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         ) {
             guard completed,
                   let vc = pageViewController.viewControllers?.first as? SinglePageContentViewController,
-                  vc.chapterIndex == parent.chapterIndex else { return }
+                  vc.chapterIndex == parent.chapterIndex else {
+                isAnimatingTransition = false
+                return
+            }
+            isAnimatingTransition = false
             DispatchQueue.main.async {
                 ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
                 self.parent.currentPageIndex = vc.pageIndex
@@ -344,8 +387,9 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     }
 }
 
-/// 高帧率跟手覆盖翻页视图（支持 1:1 跟手拖拽、甩动速度预测、长按选字查词划线与听读同步高亮）
+/// 高帧率跟手覆盖翻页视图（支持 1:1 跟手拖拽、甩动速度预测、跨章平滑滑入过渡、长按选字查词划线与听读同步高亮）
 struct CoverPageTurnView: View {
+    let chapterIndex: Int
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
     let theme: ReaderTheme
@@ -361,6 +405,8 @@ struct CoverPageTurnView: View {
 
     @State private var dragOffset: CGFloat = 0
     @State private var isAnimatingTurn: Bool = false
+    @State private var chapterEnterOffset: CGFloat = 0
+    @State private var lastObservedChapterIndex: Int = -1
 
     var body: some View {
         GeometryReader { geo in
@@ -374,7 +420,7 @@ struct CoverPageTurnView: View {
 
                 if pages.indices.contains(currentPageIndex) {
                     ReaderStaticPageBody(page: pages[currentPageIndex], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
-                        .offset(x: dragOffset < 0 ? dragOffset : 0)
+                        .offset(x: (dragOffset < 0 ? dragOffset : 0) + chapterEnterOffset)
                         .shadow(color: .black.opacity(dragOffset < 0 ? 0.26 * (1 - progress * 0.5) : 0), radius: 14, x: 5, y: 0)
                 }
 
@@ -382,6 +428,23 @@ struct CoverPageTurnView: View {
                     ReaderStaticPageBody(page: pages[currentPageIndex - 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
                         .offset(x: -width + dragOffset)
                         .shadow(color: .black.opacity(0.26 * (1 - progress * 0.4)), radius: 14, x: 5, y: 0)
+                }
+            }
+            .onAppear {
+                lastObservedChapterIndex = chapterIndex
+            }
+            .onChange(of: chapterIndex) { oldChap, newChap in
+                guard oldChap != newChap, lastObservedChapterIndex != -1 else {
+                    lastObservedChapterIndex = newChap
+                    return
+                }
+                lastObservedChapterIndex = newChap
+                let delta = newChap - oldChap
+                if abs(delta) == 1 {
+                    chapterEnterOffset = delta > 0 ? width * 0.24 : -width * 0.24
+                    withAnimation(.easeOut(duration: 0.20)) {
+                        chapterEnterOffset = 0
+                    }
                 }
             }
             .contentShape(Rectangle())
@@ -409,7 +472,7 @@ struct CoverPageTurnView: View {
                             if currentPageIndex + 1 < pages.count {
                                 animatePageAdvance(to: -width, delta: 1)
                             } else {
-                                resetDrag()
+                                dragOffset = 0
                                 onReachNextChapter()
                             }
                         } else if tx > threshold || predicted > width * 0.45 {
@@ -417,7 +480,7 @@ struct CoverPageTurnView: View {
                             if currentPageIndex > 0 {
                                 animatePageAdvance(to: width, delta: -1)
                             } else {
-                                resetDrag()
+                                dragOffset = 0
                                 onReachPreviousChapter()
                             }
                         } else {
@@ -584,7 +647,11 @@ private struct ReaderStaticPageBody: View {
                 Spacer().frame(height: metrics.noHeaderTopPad)
             }
 
-            AttributedTextLabel(attributedString: renderedAttr, onHighlightSelection: onHighlightSelection)
+            AttributedTextLabel(
+                attributedString: renderedAttr,
+                renderKey: "\(page.renderToken.uuidString)|\(page.pageIndex)|\(activeTTSParagraph ?? "")",
+                onHighlightSelection: onHighlightSelection
+            )
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             if chrome.showFooter {
@@ -618,18 +685,29 @@ private struct ReaderStaticPageBody: View {
 
 private struct AttributedTextLabel: UIViewRepresentable {
     let attributedString: NSAttributedString
+    let renderKey: String
     let onHighlightSelection: (String) -> Void
+
+    final class Coordinator {
+        var lastRenderKey: String = ""
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> SelectableReaderTextView {
         let tv = SelectableReaderTextView()
         tv.onHighlightSelection = onHighlightSelection
+        tv.attributedText = attributedString
+        context.coordinator.lastRenderKey = renderKey
         return tv
     }
 
     func updateUIView(_ uiView: SelectableReaderTextView, context: Context) {
         uiView.onHighlightSelection = onHighlightSelection
-        if uiView.attributedText != attributedString {
+        if context.coordinator.lastRenderKey != renderKey {
+            context.coordinator.lastRenderKey = renderKey
             uiView.attributedText = attributedString
+            uiView.setNeedsDisplay()
         }
     }
 }
@@ -640,6 +718,9 @@ final class SinglePageContentViewController: UIViewController {
     let pageIndex: Int
     let totalPages: Int
     let layoutSignature: String
+    let pageRenderToken: UUID
+    let appliedTheme: ReaderTheme
+    let appliedChrome: ReaderPageChromeConfig
     let chapterTitle: String
     let textLength: Int
 
@@ -677,6 +758,9 @@ final class SinglePageContentViewController: UIViewController {
         self.pageIndex = page.pageIndex
         self.totalPages = page.totalPages
         self.layoutSignature = layoutSignature
+        self.pageRenderToken = page.renderToken
+        self.appliedTheme = theme
+        self.appliedChrome = chrome
         self.chapterTitle = page.chapterTitle
         self.textLength = page.attributedText.length
         self.theme = theme

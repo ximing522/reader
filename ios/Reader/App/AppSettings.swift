@@ -240,21 +240,21 @@ final class AppSettings {
         self.bookshelfSort = BookshelfSortOrder(rawValue: defaults.string(forKey: "bookshelfSort") ?? BookshelfSortOrder.lastRead.rawValue) ?? .lastRead
         self.autoRefreshBookshelf = defaults.object(forKey: "autoRefreshBookshelf") as? Bool ?? false
 
-        // Apple Books 原生默认排版参数（原色白纸底 + 系统字体 + 适中字号/行距/边距）
+        // Apple Books 原生紧凑默认排版参数（原色白纸底 + 系统字体 + 收紧边距与段行距，最大化 iPhone 17 正文阅读占比）
         let storedFontSize = defaults.double(forKey: "reader_fontSize")
         self.fontSize = storedFontSize > 0 ? storedFontSize : 18.0
         self.fontWeightLevel = defaults.integer(forKey: "reader_fontWeightLevel")
         let storedLineSpacing = defaults.object(forKey: "reader_lineSpacing") as? Double
-        self.lineSpacing = storedLineSpacing ?? 8.0
+        self.lineSpacing = storedLineSpacing ?? 6.0
         let storedLetterSpacing = defaults.object(forKey: "reader_letterSpacing") as? Double
         self.letterSpacing = storedLetterSpacing ?? 0.0
         let storedParaSpacing = defaults.object(forKey: "reader_paragraphSpacing") as? Double
-        self.paragraphSpacing = storedParaSpacing ?? 12.0
+        self.paragraphSpacing = storedParaSpacing ?? 8.0
 
         let legacyH = defaults.double(forKey: "reader_horizontalMargin")
         let legacyV = defaults.double(forKey: "reader_verticalMargin")
-        let defaultH = legacyH > 0 ? legacyH : 20.0
-        let defaultV = legacyV > 0 ? legacyV : 16.0
+        let defaultH = legacyH > 0 ? legacyH : 16.0
+        let defaultV = legacyV > 0 ? legacyV : 6.0
         self.marginLeft = (defaults.object(forKey: "reader_marginLeft") as? Double) ?? defaultH
         self.marginRight = (defaults.object(forKey: "reader_marginRight") as? Double) ?? defaultH
         self.marginTop = (defaults.object(forKey: "reader_marginTop") as? Double) ?? defaultV
@@ -279,9 +279,9 @@ final class AppSettings {
 
         self.textJustified = defaults.object(forKey: "reader_textJustified") as? Bool ?? true
         self.titleAlignment = defaults.integer(forKey: "reader_titleAlignment")
-        self.titleSizeDelta = (defaults.object(forKey: "reader_titleSizeDelta") as? Double) ?? 5.0
-        self.titleTopSpacing = (defaults.object(forKey: "reader_titleTopSpacing") as? Double) ?? 8.0
-        self.titleBottomSpacing = (defaults.object(forKey: "reader_titleBottomSpacing") as? Double) ?? 18.0
+        self.titleSizeDelta = (defaults.object(forKey: "reader_titleSizeDelta") as? Double) ?? 4.0
+        self.titleTopSpacing = (defaults.object(forKey: "reader_titleTopSpacing") as? Double) ?? 2.0
+        self.titleBottomSpacing = (defaults.object(forKey: "reader_titleBottomSpacing") as? Double) ?? 10.0
 
         self.showHeader = defaults.object(forKey: "reader_showHeader") as? Bool ?? true
         self.showFooter = defaults.object(forKey: "reader_showFooter") as? Bool ?? true
@@ -337,6 +337,26 @@ final class AppSettings {
         self.lastAutoBackupTimestamp = defaults.double(forKey: "webdav_lastAutoBackupTs")
 
         self.searchHistory = defaults.stringArray(forKey: "search_history") ?? []
+
+        // 一次性无损升级旧版宽松默认间距至 Apple Books 紧凑规范（仅当用户保留旧默认参数时生效，绝不覆盖手动定制）
+        if defaults.integer(forKey: "reader_layoutDefaultsVersion") < 2 {
+            if marginLeft == 20.0 && marginRight == 20.0 && marginTop == 16.0 && marginBottom == 16.0 {
+                marginLeft = 16.0
+                marginRight = 16.0
+                marginTop = 6.0
+                marginBottom = 6.0
+            }
+            if lineSpacing == 8.0 && paragraphSpacing == 12.0 {
+                lineSpacing = 6.0
+                paragraphSpacing = 8.0
+            }
+            if titleTopSpacing == 8.0 && titleBottomSpacing == 18.0 {
+                titleSizeDelta = 4.0
+                titleTopSpacing = 2.0
+                titleBottomSpacing = 10.0
+            }
+            defaults.set(2, forKey: "reader_layoutDefaultsVersion")
+        }
     }
 
     /// 排版配置签名：任意排版/配色/页眉页脚参数变化即刻变更，供阅读器 `.onChange` 实时重排生效
@@ -390,19 +410,19 @@ final class AppSettings {
         fontFamily = .system
         fontWeightLevel = 0
         fontSize = 18.0
-        lineSpacing = 8.0
+        lineSpacing = 6.0
         letterSpacing = 0.0
-        paragraphSpacing = 12.0
-        marginLeft = 20.0
-        marginRight = 20.0
-        marginTop = 16.0
-        marginBottom = 16.0
+        paragraphSpacing = 8.0
+        marginLeft = 16.0
+        marginRight = 16.0
+        marginTop = 6.0
+        marginBottom = 6.0
         paragraphIndentCount = 2
         textJustified = true
         titleAlignment = 0
-        titleSizeDelta = 5.0
-        titleTopSpacing = 8.0
-        titleBottomSpacing = 18.0
+        titleSizeDelta = 4.0
+        titleTopSpacing = 2.0
+        titleBottomSpacing = 10.0
         showHeader = true
         showFooter = true
         showFooterTime = false
@@ -496,10 +516,10 @@ final class AppSettings {
             SavedReaderStylePreset(
                 id: 0, name: "Apple Books",
                 fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
-                fontSize: 18, lineSpacing: 8, letterSpacing: 0.0, paragraphSpacing: 12,
-                marginLeft: 20, marginRight: 20, marginTop: 16, marginBottom: 16,
+                fontSize: 18, lineSpacing: 6, letterSpacing: 0.0, paragraphSpacing: 8,
+                marginLeft: 16, marginRight: 16, marginTop: 6, marginBottom: 6,
                 paragraphIndentCount: 2, textJustified: true,
-                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
+                titleAlignment: 0, titleSizeDelta: 4, titleTopSpacing: 2, titleBottomSpacing: 10,
                 themeId: "original", useCustomColors: false, customBgHex: "#FFFFFF", customTextHex: "#1D1D1F",
                 followSystemAppearance: true, showHeader: true, showFooter: true,
                 showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: false
@@ -507,10 +527,10 @@ final class AppSettings {
             SavedReaderStylePreset(
                 id: 1, name: "典雅宋体",
                 fontFamilyRaw: ReaderFontFamily.songti.rawValue, fontWeightLevel: 0,
-                fontSize: 20, lineSpacing: 12, letterSpacing: 0.4, paragraphSpacing: 16,
-                marginLeft: 26, marginRight: 26, marginTop: 20, marginBottom: 20,
+                fontSize: 19, lineSpacing: 8, letterSpacing: 0.2, paragraphSpacing: 10,
+                marginLeft: 18, marginRight: 18, marginTop: 8, marginBottom: 8,
                 paragraphIndentCount: 2, textJustified: true,
-                titleAlignment: 1, titleSizeDelta: 6, titleTopSpacing: 12, titleBottomSpacing: 22,
+                titleAlignment: 1, titleSizeDelta: 5, titleTopSpacing: 4, titleBottomSpacing: 12,
                 themeId: "calm", useCustomColors: false, customBgHex: "#EFE6D5", customTextHex: "#332B22",
                 followSystemAppearance: false, showHeader: true, showFooter: true,
                 showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: true
@@ -518,10 +538,10 @@ final class AppSettings {
             SavedReaderStylePreset(
                 id: 2, name: "护眼豆沙",
                 fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
-                fontSize: 19, lineSpacing: 11, letterSpacing: 0.2, paragraphSpacing: 14,
-                marginLeft: 22, marginRight: 22, marginTop: 16, marginBottom: 16,
+                fontSize: 18.5, lineSpacing: 7, letterSpacing: 0.1, paragraphSpacing: 9,
+                marginLeft: 16, marginRight: 16, marginTop: 6, marginBottom: 6,
                 paragraphIndentCount: 2, textJustified: true,
-                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 16,
+                titleAlignment: 0, titleSizeDelta: 4, titleTopSpacing: 2, titleBottomSpacing: 10,
                 themeId: "focus", useCustomColors: false, customBgHex: "#DDE8D8", customTextHex: "#223022",
                 followSystemAppearance: false, showHeader: true, showFooter: true,
                 showFooterTime: true, showFooterBattery: true, showHeaderFooterDivider: false
@@ -529,10 +549,10 @@ final class AppSettings {
             SavedReaderStylePreset(
                 id: 3, name: "大字舒适",
                 fontFamilyRaw: ReaderFontFamily.heiti.rawValue, fontWeightLevel: 1,
-                fontSize: 23, lineSpacing: 14, letterSpacing: 0.4, paragraphSpacing: 18,
-                marginLeft: 20, marginRight: 20, marginTop: 16, marginBottom: 16,
+                fontSize: 22, lineSpacing: 9, letterSpacing: 0.3, paragraphSpacing: 12,
+                marginLeft: 16, marginRight: 16, marginTop: 6, marginBottom: 6,
                 paragraphIndentCount: 2, textJustified: false,
-                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
+                titleAlignment: 0, titleSizeDelta: 4, titleTopSpacing: 2, titleBottomSpacing: 10,
                 themeId: "original", useCustomColors: false, customBgHex: "#FFFFFF", customTextHex: "#1D1D1F",
                 followSystemAppearance: true, showHeader: true, showFooter: true,
                 showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: false
@@ -540,10 +560,10 @@ final class AppSettings {
             SavedReaderStylePreset(
                 id: 4, name: "深夜沉浸",
                 fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
-                fontSize: 19, lineSpacing: 11, letterSpacing: 0.2, paragraphSpacing: 14,
-                marginLeft: 24, marginRight: 24, marginTop: 18, marginBottom: 18,
+                fontSize: 18.5, lineSpacing: 7, letterSpacing: 0.1, paragraphSpacing: 9,
+                marginLeft: 16, marginRight: 16, marginTop: 6, marginBottom: 6,
                 paragraphIndentCount: 2, textJustified: true,
-                titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
+                titleAlignment: 0, titleSizeDelta: 4, titleTopSpacing: 2, titleBottomSpacing: 10,
                 themeId: "night", useCustomColors: false, customBgHex: "#1C1C1E", customTextHex: "#D1D1D6",
                 followSystemAppearance: false, showHeader: true, showFooter: true,
                 showFooterTime: true, showFooterBattery: false, showHeaderFooterDivider: false

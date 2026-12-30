@@ -66,14 +66,15 @@ struct ReaderPageMetrics: Sendable, Equatable {
     ) {
         self.marginLeft = marginLeft
         self.marginRight = marginRight
-        self.headerTopPad = max(2, marginTop * 0.25)
-        self.headerBottomGap = max(4, marginTop * 0.35)
-        self.noHeaderTopPad = max(4, marginTop * 0.60)
-        self.footerTopGap = max(4, marginBottom * 0.35)
-        self.footerBottomPad = max(2, marginBottom * 0.25)
-        self.noFooterBottomPad = max(4, marginBottom * 0.60)
-        self.chromeLineHeight = ceil(max(headerFooterFontSize, 10) * 1.32)
-        self.dividerSpacing = 3
+        // 按 Apple Books 紧凑规范：viewport 已位于安全区内部，页眉/页脚仅占单行且贴近安全区边缘，最大化正文占比
+        self.headerTopPad = max(0, marginTop * 0.20)
+        self.headerBottomGap = max(3, marginTop * 0.50)
+        self.noHeaderTopPad = max(2, marginTop * 0.70)
+        self.footerTopGap = max(3, marginBottom * 0.50)
+        self.footerBottomPad = max(0, marginBottom * 0.20)
+        self.noFooterBottomPad = max(2, marginBottom * 0.70)
+        self.chromeLineHeight = ceil(max(headerFooterFontSize, 10) * 1.18)
+        self.dividerSpacing = 2.5
         self.dividerThickness = 0.5
 
         let dividerBlock: CGFloat = showDivider ? (dividerSpacing + dividerThickness) : 0
@@ -85,7 +86,7 @@ struct ReaderPageMetrics: Sendable, Equatable {
             : noFooterBottomPad
 
         self.textWidth = max(120, viewportSize.width - marginLeft - marginRight)
-        self.textHeight = max(180, viewportSize.height - headerReserve - footerReserve - 2)
+        self.textHeight = max(180, viewportSize.height - headerReserve - footerReserve - 1)
     }
 
     init(viewportSize: CGSize, config: ReaderTypographySnapshot) {
@@ -217,7 +218,7 @@ extension ReaderTypographySnapshot {
     }
 }
 
-/// 单个分页数据
+/// 单个分页数据（携带每次排版生成的独立 renderToken，确保 UIPageViewController 100% 感知排版变更绝不吞掉新排版）
 struct ReaderPage: Identifiable, @unchecked Sendable {
     let id: Int
     let pageIndex: Int
@@ -225,9 +226,19 @@ struct ReaderPage: Identifiable, @unchecked Sendable {
     let chapterTitle: String
     let attributedText: NSAttributedString
     let charRange: NSRange
+    let renderToken: UUID
 }
 
-/// 原生 TextKit 后台异步精准排版分页器
+/// 内部行片段结构（用于精准孤行/寡行 Widow & Orphan 分页后处理）
+private struct LayoutLineFragment {
+    let charRange: NSRange
+    let rect: CGRect
+    let usedRect: CGRect
+    let paragraphId: Int
+    let isTitle: Bool
+}
+
+/// 原生 TextKit 后台异步精准排版分页器（含出版级孤行/寡行控制与章末平衡）
 enum ReaderPaginator {
     /// 在后台线程执行章节正文排版与分页，彻底消除打开长章节、切章与拖动字号滑块时的主线程掉帧
     static func paginateAsync(
@@ -247,10 +258,8 @@ enum ReaderPaginator {
         viewportSize: CGSize,
         config: ReaderTypographySnapshot
     ) -> [ReaderPage] {
-        // 适配全尺寸 iPhone（含 iPhone 17 动态岛安全区）：viewportSize 已是安全区内部尺寸，
-        // 与渲染层共享同一套 ReaderPageMetrics，确保不同页边距/分割线组合下绝不裁切末行、也不产生多余留白
         let metrics = ReaderPageMetrics(viewportSize: viewportSize, config: config)
-        let containerSize = CGSize(width: metrics.textWidth, height: metrics.textHeight)
+        let pageMaxHeight = metrics.textHeight
 
         let family = ReaderFontFamily(rawValue: config.fontFamilyRaw) ?? .system
         let textColor = UIColor(hex: config.textHex)
@@ -258,7 +267,7 @@ enum ReaderPaginator {
         let bodyFont = family.uiFont(size: CGFloat(config.fontSize), weightLevel: config.fontWeightLevel)
 
         let titlePara = NSMutableParagraphStyle()
-        titlePara.lineSpacing = 6
+        titlePara.lineSpacing = 4
         titlePara.paragraphSpacingBefore = CGFloat(config.titleTopSpacing)
         titlePara.paragraphSpacing = CGFloat(config.titleBottomSpacing)
         titlePara.alignment = config.titleAlignment == 1 ? .center : .left
@@ -270,9 +279,11 @@ enum ReaderPaginator {
         bodyPara.lineBreakMode = .byWordWrapping
 
         let fullAttr = NSMutableAttributedString()
+        var titleCharEnd = 0
         if config.titleAlignment != 2 && !chapterTitle.isEmpty {
+            let titleStr = chapterTitle + "\n"
             fullAttr.append(NSAttributedString(
-                string: chapterTitle + "\n",
+                string: titleStr,
                 attributes: [
                     .font: titleFont,
                     .foregroundColor: textColor,
@@ -280,6 +291,7 @@ enum ReaderPaginator {
                     .kern: CGFloat(config.letterSpacing * 0.5)
                 ]
             ))
+            titleCharEnd = fullAttr.length
         }
 
         let formattedBody = ContentPurifier.formatParagraphs(bodyText, indentCount: config.paragraphIndentCount)
@@ -297,24 +309,172 @@ enum ReaderPaginator {
         let layoutManager = NSLayoutManager()
         textStorage.addLayoutManager(layoutManager)
 
-        var rawPages: [(NSAttributedString, NSRange)] = []
-        var glyphIndex = 0
+        // 单容器完整行布局，提取每一可视化行的精确坐标与段落归属
+        let measureContainer = NSTextContainer(size: CGSize(width: metrics.textWidth, height: CGFloat.greatestFiniteMagnitude))
+        measureContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(measureContainer)
+        layoutManager.ensureLayout(for: measureContainer)
+
         let totalGlyphs = layoutManager.numberOfGlyphs
+        let nsStr = fullAttr.string as NSString
+        var lines: [LayoutLineFragment] = []
+        lines.reserveCapacity(max(32, nsStr.length / 18))
 
-        while glyphIndex < totalGlyphs {
-            let container = NSTextContainer(size: containerSize)
-            container.lineFragmentPadding = 0
-            layoutManager.addTextContainer(container)
+        if totalGlyphs > 0 {
+            var currentParaId = 0
+            layoutManager.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: totalGlyphs)) { rect, usedRect, _, glyphRange, _ in
+                let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+                guard charRange.length > 0 else { return }
+                let isTitle = titleCharEnd > 0 && charRange.location < titleCharEnd
+                lines.append(LayoutLineFragment(
+                    charRange: charRange,
+                    rect: rect,
+                    usedRect: usedRect,
+                    paragraphId: currentParaId,
+                    isTitle: isTitle
+                ))
+                let lastIdx = NSMaxRange(charRange) - 1
+                if lastIdx >= 0 && lastIdx < nsStr.length && nsStr.character(at: lastIdx) == 0x0A {
+                    currentParaId += 1
+                }
+            }
+        }
 
-            let glyphRange = layoutManager.glyphRange(for: container)
-            guard glyphRange.length > 0 else { break }
+        // 计算行区间 [start ..< end] 在 UITextView 中的实际渲染高度（不含页尾多余段距）
+        func sliceHeight(_ start: Int, _ end: Int) -> CGFloat {
+            guard end > start else { return 0 }
+            let originY: CGFloat = (start == 0) ? 0 : lines[start].rect.minY
+            let last = lines[end - 1]
+            let visualBottom = last.rect.minY + max(last.usedRect.maxY - last.rect.minY, last.usedRect.height)
+            return max(0, visualBottom - originY)
+        }
 
-            let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-            let subAttr = fullAttr.attributedSubstring(from: charRange)
-            rawPages.append((subAttr, charRange))
-            glyphIndex = NSMaxRange(glyphRange)
+        // 统计同一段落连续行数
+        func paraLinesBefore(_ split: Int, downTo lowerBound: Int) -> Int {
+            guard split > lowerBound else { return 0 }
+            let pid = lines[split - 1].paragraphId
+            var count = 0
+            var i = split - 1
+            while i >= lowerBound && lines[i].paragraphId == pid {
+                count += 1
+                i -= 1
+            }
+            return count
+        }
 
-            if rawPages.count >= 400 { break }
+        func paraLinesFrom(_ split: Int) -> Int {
+            guard split < lines.count else { return 0 }
+            let pid = lines[split].paragraphId
+            var count = 0
+            var i = split
+            while i < lines.count && lines[i].paragraphId == pid {
+                count += 1
+                i += 1
+            }
+            return count
+        }
+
+        // 逐页切片 + 孤行/寡行（Widow & Orphan）后处理：
+        // 段落跨页时，页首与页尾均至少保留 2 行，杜绝“页首只剩段尾一行（如‘沉沉睡去。’）”与“页尾只剩段首一行”
+        var pageLineRanges: [Range<Int>] = []
+        var cursor = 0
+        let totalLines = lines.count
+
+        while cursor < totalLines && pageLineRanges.count < 400 {
+            var end = cursor + 1
+            while end < totalLines && sliceHeight(cursor, end + 1) <= pageMaxHeight {
+                end += 1
+            }
+
+            if end < totalLines {
+                let prevLine = lines[end - 1]
+                let nextLine = lines[end]
+
+                // 避免章节标题孤悬在页底
+                if prevLine.isTitle && !nextLine.isTitle && (end - cursor) >= 2 {
+                    var titleStart = end - 1
+                    while titleStart > cursor && lines[titleStart - 1].isTitle {
+                        titleStart -= 1
+                    }
+                    if titleStart > cursor {
+                        end = titleStart
+                    }
+                } else if prevLine.paragraphId == nextLine.paragraphId {
+                    let prevParaCount = paraLinesBefore(end, downTo: cursor)
+                    let nextParaCount = paraLinesFrom(end)
+
+                    if prevParaCount == 1 && (end - cursor) >= 2 {
+                        // 页尾孤行（Orphan）：将段首孤行下移至下一页，使段落从下一页完整起排
+                        end -= 1
+                    } else if nextParaCount == 1 {
+                        // 页首孤行（Widow，如段末“沉沉睡去。”独自落到下一页首行）
+                        if prevParaCount >= 3 && (end - cursor) >= 2 {
+                            // 从当前页末下移 1 行至下一页：本页保留 >=2 行，下一页页首 >=2 行
+                            end -= 1
+                        } else if prevParaCount == 2 && (end - cursor) >= 4 {
+                            // 3 行短段落（2+1）：整段下移至下一页（0+3），双向零孤行
+                            end -= 2
+                        }
+                    }
+                }
+            }
+
+            if end <= cursor { end = cursor + 1 }
+            pageLineRanges.append(cursor..<end)
+            cursor = end
+        }
+
+        // 章末稀疏尾页均衡：若末页仅剩 1~2 行（且高度不足满页 14%），在满足不制造新孤行的前提下从倒数第二页匀下 1~2 行，避免章末留大片空白
+        if pageLineRanges.count >= 2 {
+            let lastIdx = pageLineRanges.count - 1
+            let prevRange = pageLineRanges[lastIdx - 1]
+            let lastRange = pageLineRanges[lastIdx]
+            let lastLineCount = lastRange.count
+            let lastHeight = sliceHeight(lastRange.lowerBound, lastRange.upperBound)
+
+            if lastLineCount <= 2 && lastHeight < pageMaxHeight * 0.14 && prevRange.count >= 6 {
+                let split = prevRange.upperBound
+                let tailParaCount = paraLinesBefore(split, downTo: prevRange.lowerBound)
+                var shift = 0
+                if lines[split - 1].paragraphId == lines[split].paragraphId {
+                    if tailParaCount >= 4 {
+                        shift = 2
+                    } else if tailParaCount == 3 {
+                        shift = 1
+                    }
+                } else {
+                    if tailParaCount == 1 || tailParaCount == 2 {
+                        shift = tailParaCount
+                    } else if tailParaCount >= 4 {
+                        shift = 2
+                    }
+                }
+                if shift > 0 && prevRange.count - shift >= 4 {
+                    let newSplit = split - shift
+                    if sliceHeight(newSplit, lastRange.upperBound) <= pageMaxHeight {
+                        pageLineRanges[lastIdx - 1] = prevRange.lowerBound..<newSplit
+                        pageLineRanges[lastIdx] = newSplit..<lastRange.upperBound
+                    }
+                }
+            }
+        }
+
+        var rawPages: [(NSAttributedString, NSRange)] = []
+        rawPages.reserveCapacity(pageLineRanges.count)
+        for lineRange in pageLineRanges {
+            let startChar = lines[lineRange.lowerBound].charRange.location
+            let endChar = NSMaxRange(lines[lineRange.upperBound - 1].charRange)
+            let fullRange = NSRange(location: startChar, length: max(0, endChar - startChar))
+            guard fullRange.length > 0 else { continue }
+
+            // 裁去页末多余的单个换行符，防止 UITextView 在末行下方多留一行空白；charRange 仍完整覆盖全部字符偏移
+            var displayLength = fullRange.length
+            if displayLength > 1 && nsStr.character(at: startChar + displayLength - 1) == 0x0A {
+                displayLength -= 1
+            }
+            let displayRange = NSRange(location: startChar, length: displayLength)
+            let subAttr = fullAttr.attributedSubstring(from: displayRange)
+            rawPages.append((subAttr, fullRange))
         }
 
         if rawPages.isEmpty {
@@ -325,6 +485,7 @@ enum ReaderPaginator {
             rawPages.append((fallback, NSRange(location: 0, length: fallback.length)))
         }
 
+        let renderToken = UUID()
         let total = rawPages.count
         return rawPages.enumerated().map { idx, item in
             ReaderPage(
@@ -333,7 +494,8 @@ enum ReaderPaginator {
                 totalPages: total,
                 chapterTitle: chapterTitle,
                 attributedText: item.0,
-                charRange: item.1
+                charRange: item.1,
+                renderToken: renderToken
             )
         }
     }

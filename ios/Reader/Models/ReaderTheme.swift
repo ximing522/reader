@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CoreText
 
 /// 阅读主题配色预设（默认遵循 Apple Books 纸感配色体系，完整兼顾护眼与夜间模式）
 struct ReaderTheme: Identifiable, Hashable {
@@ -93,31 +94,73 @@ enum ReaderFontFamily: String, CaseIterable, Identifiable {
         case .system:
             return UIFont.systemFont(ofSize: size, weight: weight)
         case .serif:
+            // iOS 原生 `.withDesign(.serif)` 仅对英文生效、中文会回退苹方无衬线；
+            // 显式优先使用系统内置 Hiragino Mincho（真衬线宋体字形），保障中英文均为书卷衬线
+            let minchoName = weightLevel >= 2 ? "HiraMinProN-W6" : "HiraMinProN-W3"
+            if let f = UIFont(name: minchoName, size: size) {
+                return f
+            }
             let base = UIFont.systemFont(ofSize: size, weight: weight)
             if let desc = base.fontDescriptor.withDesign(.serif) {
                 return UIFont(descriptor: desc, size: size)
             }
-            return UIFont(name: "STSongti-SC-Regular", size: size) ?? base
+            return base
         case .songti:
-            let name = weightLevel >= 2 ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
-            return UIFont(name: name, size: size)
-                ?? UIFont(name: "Songti SC", size: size)
+            let preferred = weightLevel >= 2 ? "STSongti-SC-Bold" : "STSongti-SC-Regular"
+            if let f = UIFont(name: preferred, size: size) ?? UIFont(name: "Songti SC", size: size) {
+                return f
+            }
+            Self.requestSystemFontAssetIfNeeded(preferred)
+            // 立即回退 iOS 100% 内置真宋体字形 Hiragino Mincho，切字体即刻可见变化
+            let fallbackName = weightLevel >= 2 ? "HiraMinProN-W6" : "HiraMinProN-W3"
+            return UIFont(name: fallbackName, size: size)
                 ?? UIFont.systemFont(ofSize: size, weight: weight)
         case .kaiti:
-            let name = weightLevel >= 2 ? "STKaitiSC-Bold" : "STKaitiSC-Regular"
-            return UIFont(name: name, size: size)
+            let preferred = weightLevel >= 2 ? "STKaitiSC-Bold" : "STKaitiSC-Regular"
+            if let f = UIFont(name: preferred, size: size)
                 ?? UIFont(name: "Kaiti SC", size: size)
-                ?? UIFont.systemFont(ofSize: size, weight: weight)
+                ?? UIFont(name: "BiauKai", size: size) {
+                return f
+            }
+            Self.requestSystemFontAssetIfNeeded(preferred)
+            // 未下载楷体资产包时，用内置 Hiragino Mincho 叠轻度手写斜体矩阵，保持可辨识书卷手写感
+            let baseName = weightLevel >= 2 ? "HiraMinProN-W6" : "HiraMinProN-W3"
+            let base = UIFont(name: baseName, size: size) ?? UIFont.systemFont(ofSize: size, weight: weight)
+            let oblique = CGAffineTransform(a: 1, b: 0, c: 0.14, d: 1, tx: 0, ty: 0)
+            let desc = base.fontDescriptor.withMatrix(oblique)
+            return UIFont(descriptor: desc, size: size)
         case .yuanti:
-            let name = weightLevel >= 2 ? "STYuanti-SC-Bold" : "STYuanti-SC-Regular"
-            return UIFont(name: name, size: size)
-                ?? UIFont(name: "Yuanti SC", size: size)
-                ?? UIFont.systemFont(ofSize: size, weight: weight)
+            let preferred = weightLevel >= 2 ? "STYuanti-SC-Bold" : "STYuanti-SC-Regular"
+            if let f = UIFont(name: preferred, size: size) ?? UIFont(name: "Yuanti SC", size: size) {
+                return f
+            }
+            Self.requestSystemFontAssetIfNeeded(preferred)
+            // 立即回退 iOS 100% 内置圆体字形 Hiragino Maru Gothic（并叠加 SF Rounded）
+            if let maru = UIFont(name: "HiraMaruProN-W4", size: size) {
+                return maru
+            }
+            let base = UIFont.systemFont(ofSize: size, weight: weight)
+            if let desc = base.fontDescriptor.withDesign(.rounded) {
+                return UIFont(descriptor: desc, size: size)
+            }
+            return base
         case .heiti:
             let name = weightLevel >= 2 ? "PingFangSC-Semibold" : (weightLevel == 1 ? "PingFangSC-Medium" : "PingFangSC-Regular")
             return UIFont(name: name, size: size)
                 ?? UIFont.systemFont(ofSize: size, weight: weight)
         }
+    }
+
+    private static let requestedLock = NSLock()
+    private static var requestedAssets = Set<String>()
+
+    private static func requestSystemFontAssetIfNeeded(_ postScriptName: String) {
+        requestedLock.lock()
+        let shouldRequest = requestedAssets.insert(postScriptName).inserted
+        requestedLock.unlock()
+        guard shouldRequest else { return }
+        let desc = CTFontDescriptorCreateWithNameAndSize(postScriptName as CFString, 0)
+        CTFontDescriptorMatchFontDescriptorsWithProgressHandler([desc] as CFArray, nil) { _, _ in true }
     }
 
     func uiFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
@@ -182,8 +225,16 @@ extension Color {
     func toHex() -> String {
         let ui = UIColor(self)
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ui.getRed(&r, green: &g, blue: &b, alpha: &a)
-        return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+        if !ui.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            var white: CGFloat = 0
+            if ui.getWhite(&white, alpha: &a) {
+                r = white; g = white; b = white
+            }
+        }
+        let cr = Int(round(min(max(r, 0), 1) * 255))
+        let cg = Int(round(min(max(g, 0), 1) * 255))
+        let cb = Int(round(min(max(b, 0), 1) * 255))
+        return String(format: "#%02X%02X%02X", cr, cg, cb)
     }
 }
 

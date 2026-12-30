@@ -251,16 +251,16 @@ struct ReaderSettingsSheet: View {
                                     settings.marginRight = $0
                                 }
                             ),
-                            range: 6...52,
+                            range: 4...48,
                             step: 1,
                             format: { "\(Int($0))pt" }
                         )
                     } else {
-                        fineStepperSliderRow(title: "左边距", value: $settings.marginLeft, range: 6...52, step: 1, format: { "\(Int($0))pt" })
-                        fineStepperSliderRow(title: "右边距", value: $settings.marginRight, range: 6...52, step: 1, format: { "\(Int($0))pt" })
+                        fineStepperSliderRow(title: "左边距", value: $settings.marginLeft, range: 4...48, step: 1, format: { "\(Int($0))pt" })
+                        fineStepperSliderRow(title: "右边距", value: $settings.marginRight, range: 4...48, step: 1, format: { "\(Int($0))pt" })
                     }
-                    fineStepperSliderRow(title: "上边距", value: $settings.marginTop, range: 4...48, step: 1, format: { "\(Int($0))pt" })
-                    fineStepperSliderRow(title: "下边距", value: $settings.marginBottom, range: 4...48, step: 1, format: { "\(Int($0))pt" })
+                    fineStepperSliderRow(title: "上边距", value: $settings.marginTop, range: 0...40, step: 1, format: { "\(Int($0))pt" })
+                    fineStepperSliderRow(title: "下边距", value: $settings.marginBottom, range: 0...40, step: 1, format: { "\(Int($0))pt" })
                 }
 
                 // 7. 段落缩进与章节标题样式
@@ -298,8 +298,8 @@ struct ReaderSettingsSheet: View {
 
                     if settings.titleAlignment != 2 {
                         fineStepperSliderRow(title: "标题加大", value: $settings.titleSizeDelta, range: 0...12, step: 1, format: { "+\(Int($0))pt" })
-                        fineStepperSliderRow(title: "标题上距", value: $settings.titleTopSpacing, range: 0...32, step: 1, format: { "\(Int($0))pt" })
-                        fineStepperSliderRow(title: "标题下距", value: $settings.titleBottomSpacing, range: 4...36, step: 1, format: { "\(Int($0))pt" })
+                        fineStepperSliderRow(title: "标题上距", value: $settings.titleTopSpacing, range: 0...24, step: 1, format: { "\(Int($0))pt" })
+                        fineStepperSliderRow(title: "标题下距", value: $settings.titleBottomSpacing, range: 2...28, step: 1, format: { "\(Int($0))pt" })
                     }
 
                     HStack {
@@ -518,10 +518,10 @@ struct ReaderSettingsSheet: View {
                 .padding(.top, 10)
             }
         }
-        .padding(.leading, CGFloat(min(settings.marginLeft, 36)))
-        .padding(.trailing, CGFloat(min(settings.marginRight, 36)))
-        .padding(.top, CGFloat(min(settings.marginTop, 28)))
-        .padding(.bottom, CGFloat(min(settings.marginBottom, 28)))
+        .padding(.leading, CGFloat(min(settings.marginLeft, 32)))
+        .padding(.trailing, CGFloat(min(settings.marginRight, 32)))
+        .padding(.top, CGFloat(max(8, min(settings.marginTop + 4, 24))))
+        .padding(.bottom, CGFloat(max(8, min(settings.marginBottom + 4, 24))))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(theme.backgroundColor)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))

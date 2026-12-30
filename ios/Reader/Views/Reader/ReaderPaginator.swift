@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// 页眉、页脚与四边页边距渲染配置（跨翻页模式复用，对齐 Legado TipConfig + 四边独立边距 + 点击区域模式）
-struct ReaderPageChromeConfig: Sendable, Equatable {
+struct ReaderPageChromeConfig: Sendable, Hashable {
     let marginLeft: CGFloat
     let marginRight: CGFloat
     let marginTop: CGFloat

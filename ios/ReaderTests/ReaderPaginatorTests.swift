@@ -291,7 +291,7 @@ final class ReaderPaginatorTests: XCTestCase {
         let viewport = CGSize(width: 402, height: 796)
         let cfg = makeConfig()
         let para = "青灯古卷映疏窗，夜雨微凉落石阶。远山隐约闻猿啸，长夜独行听松涛。"
-        let body = Array(repeating: para, count: 26).joined(separator: "\n")
+        let body = Array(repeating: para, count: 36).joined(separator: "\n")
 
         let ch0Pages = ReaderPaginator.paginate(chapterTitle: "第一章 启程", bodyText: body, viewportSize: viewport, config: cfg)
         let ch1Pages = ReaderPaginator.paginate(chapterTitle: "第二章 渡江", bodyText: body, viewportSize: viewport, config: cfg)
@@ -337,11 +337,12 @@ final class ReaderPaginatorTests: XCTestCase {
     func testFallbackBoundarySwipeMutualExclusion() {
         let viewport = CGSize(width: 402, height: 796)
         let cfg = makeConfig()
-        let body = Array(repeating: "风吹柳絮满城飞，春水初生映落晖。", count: 24).joined(separator: "\n")
+        let body = Array(repeating: "风吹柳絮满城飞，春水初生映落晖。", count: 44).joined(separator: "\n")
 
         let ch0Pages = ReaderPaginator.paginate(chapterTitle: "第一章", bodyText: body, viewportSize: viewport, config: cfg)
         let ch1Pages = ReaderPaginator.paginate(chapterTitle: "第二章", bodyText: body, viewportSize: viewport, config: cfg)
         let ch2Pages = ReaderPaginator.paginate(chapterTitle: "第三章", bodyText: body, viewportSize: viewport, config: cfg)
+        XCTAssertGreaterThanOrEqual(ch1Pages.count, 2)
 
         let slice0 = ReaderChapterSlice(chapterIndex: 0, chapterTitle: "第一章", totalChapters: 3, pages: ch0Pages)
         let slice1 = ReaderChapterSlice(chapterIndex: 1, chapterTitle: "第二章", totalChapters: 3, pages: ch1Pages)

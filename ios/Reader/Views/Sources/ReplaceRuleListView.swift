@@ -16,15 +16,28 @@ struct ReplaceRuleListView: View {
     @State private var alertMessage: String? = nil
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
+        Group {
             if rules.isEmpty {
-                ContentUnavailableView(
-                    "暂无替换净化规则",
-                    systemImage: "wand.and.stars",
-                    description: Text("可添加正则或文本规则过滤网页广告、乱码与错别字，兼容安卓阅读 3.0 替换规则 JSON。")
-                )
+                VStack(spacing: 16) {
+                    ContentUnavailableView(
+                        "暂无替换净化规则",
+                        systemImage: "wand.and.stars",
+                        description: Text("可一键导入预置常用去广告规则，或导入兼容安卓阅读 3.0 的替换规则 JSON。")
+                    )
+                    Button {
+                        installPresetAdCleanRules()
+                    } label: {
+                        Label("一键导入预置去广告规则", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .liquidGlassCapsule(isSelected: true, variant: .regular)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+                .background(NeutralPageBackground())
             } else {
                 List {
                     ForEach(rules) { rule in
@@ -86,6 +99,11 @@ struct ReplaceRuleListView: View {
                         showEditor = true
                     } label: {
                         Label("新建规则", systemImage: "plus")
+                    }
+                    Button {
+                        installPresetAdCleanRules()
+                    } label: {
+                        Label("一键导入预置去广告规则", systemImage: "sparkles")
                     }
                     Button {
                         showURLImport = true
@@ -188,6 +206,42 @@ struct ReplaceRuleListView: View {
         if let data = try? encoder.encode(dtos), let str = String(data: data, encoding: .utf8) {
             UIPasteboard.general.string = str
             alertMessage = "已复制 \(dtos.count) 条替换规则到剪贴板"
+        }
+    }
+
+    private func installPresetAdCleanRules() {
+        let presets: [(name: String, pattern: String, replacement: String, isRegex: Bool)] = [
+            ("去除网页网址与域名广告", #"(?i)(?:https?://|www\.)[a-z0-9\-\.]+\.[a-z]{2,}(?:/[^\s\u4e00-\u9fa5]*)?"#, "", true),
+            ("去除求月票推荐票打赏行", #"(?m)^.*(?:求月票|求推荐票|求订阅|求收藏|打赏支持|投推荐票|点个收藏).*$"#, "", true),
+            ("去除章末加群与最新章节提示", #"(?m)^.*(?:本章未完|请翻页|请记住本书首发域名|手机版阅读网址|加入书架方便阅读|书友群).*$"#, "", true),
+            ("去除常见广告括号注脚", #"[（(]\s*(?:未完待续|本章完|求票|ps：|PS：)[^）)]{0,40}[）)]"#, "", true),
+            ("合并异常连续空白符", #"[ \t]{3,}"#, " ", true)
+        ]
+        let existingNames = Set(rules.map(\.name))
+        var added = 0
+        var order = (rules.map(\.sortOrder).max() ?? 0) + 1
+        for p in presets where !existingNames.contains(p.name) {
+            modelContext.insert(ReplaceRuleRecord(
+                name: p.name,
+                group: "预置去广告",
+                pattern: p.pattern,
+                replacement: p.replacement,
+                scope: "",
+                isEnabled: true,
+                isRegex: p.isRegex,
+                scopeTitle: false,
+                scopeContent: true,
+                sortOrder: order
+            ))
+            order += 1
+            added += 1
+        }
+        do {
+            try modelContext.save()
+            alertMessage = added > 0 ? "已导入 \(added) 条预置去广告净化规则并启用" : "预置去广告规则均已存在"
+        } catch {
+            AppLogger.storage.error("保存预置去广告规则失败: \(error.localizedDescription, privacy: .public)")
+            alertMessage = "导入失败：\(error.localizedDescription)"
         }
     }
 }

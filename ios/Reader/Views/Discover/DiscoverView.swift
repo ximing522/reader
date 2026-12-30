@@ -148,6 +148,7 @@ struct DiscoverView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
+            .contentMargins(.bottom, 28, for: .scrollContent)
         }
     }
 
@@ -313,10 +314,20 @@ struct DiscoverView: View {
                                             .background(Color.accentColor, in: Capsule())
                                     }
 
-                                    Text("\(group.primary.author) · \(group.primary.originName)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text("\(group.primary.author) · \(group.primary.originName)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                        if let wc = group.primary.wordCount, !wc.isEmpty {
+                                            Text(wc)
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                        }
+                                    }
 
                                     if let latest = group.primary.latestChapterTitle, !latest.isEmpty {
                                         Text("最新：\(latest)")
@@ -337,11 +348,61 @@ struct DiscoverView: View {
                         }
                         .buttonStyle(.plain)
                     }
+
+                    // 相似推荐（基于当前结果作者/分类一键延伸探索）
+                    let relatedTerms = relatedRecommendationTerms
+                    if !relatedTerms.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("相似推荐")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(relatedTerms, id: \.self) { term in
+                                        Button {
+                                            keyword = term
+                                            startSearch()
+                                        } label: {
+                                            Text(term)
+                                                .font(.caption.weight(.medium))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .liquidGlassCapsule(variant: .regular)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 8)
+                    }
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, 24)
+                .padding(.bottom, 36)
             }
+            .contentMargins(.bottom, 24, for: .scrollContent)
         }
+    }
+
+    private var relatedRecommendationTerms: [String] {
+        var terms: [String] = []
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for g in aggregatedResults.prefix(12) {
+            let author = g.primary.author.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !author.isEmpty && author != "未知作者" && author.lowercased() != q && !terms.contains(author) {
+                terms.append(author)
+            }
+            if let kind = g.primary.kind {
+                for tag in kind.split(whereSeparator: { ",，/ ".contains($0) }) {
+                    let t = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t.count >= 2 && t.count <= 6 && t.lowercased() != q && !terms.contains(t) {
+                        terms.append(t)
+                    }
+                }
+            }
+            if terms.count >= 8 { break }
+        }
+        return terms
     }
 
     // MARK: - RSS 订阅模块
@@ -376,7 +437,7 @@ struct DiscoverView: View {
                         try? modelContext.save()
                     }
                 }
-                .listStyle(.insetGrouped)
+                .appleBooksListSurface()
             }
         }
     }

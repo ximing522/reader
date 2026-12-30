@@ -137,6 +137,21 @@ final class AppSettings {
     var lockHorizontalMargins: Bool { // 左右页边距是否联动调节
         didSet { defaults.set(lockHorizontalMargins, forKey: "reader_lockHorizontalMargins") }
     }
+    var preloadChapterCount: Int { // 切章后台预加载章数（1 / 3 / 5）
+        didSet { defaults.set(preloadChapterCount, forKey: "reader_preloadChapterCount") }
+    }
+    var eyeCareWarmth: Double { // 护眼暖色温遮罩强度（0.0 ~ 0.45）
+        didSet { defaults.set(eyeCareWarmth, forKey: "reader_eyeCareWarmth") }
+    }
+    var nightCustomBrightness: Double { // 夜间模式独立亮度（0.05 ~ 1.0）
+        didSet { defaults.set(nightCustomBrightness, forKey: "reader_nightCustomBrightness") }
+    }
+    var pageTurnHapticEnabled: Bool { // 翻页轻震动反馈开关
+        didSet { defaults.set(pageTurnHapticEnabled, forKey: "reader_pageTurnHapticEnabled") }
+    }
+    var cacheOnlyOnWiFi: Bool { // 仅 Wi-Fi 环境下自动缓存
+        didSet { defaults.set(cacheOnlyOnWiFi, forKey: "cache_onlyOnWiFi") }
+    }
 
     var hideStatusBar: Bool {
         didSet { defaults.set(hideStatusBar, forKey: "reader_hideStatusBar") }
@@ -166,12 +181,33 @@ final class AppSettings {
         }
     }
 
-    // MARK: - 听书 TTS 设置
+    // MARK: - 听书 TTS 设置（支持系统语音语速/音调 + Legado 兼容自定义 HTTP TTS）
     var ttsRate: Float {
         didSet { defaults.set(ttsRate, forKey: "tts_rate") }
     }
+    var ttsPitch: Float {
+        didSet { defaults.set(ttsPitch, forKey: "tts_pitch") }
+    }
     var ttsVoiceIdentifier: String {
         didSet { defaults.set(ttsVoiceIdentifier, forKey: "tts_voiceId") }
+    }
+    var customTTSEnabled: Bool {
+        didSet { defaults.set(customTTSEnabled, forKey: "tts_customEnabled") }
+    }
+    var customTTSName: String {
+        didSet { defaults.set(customTTSName, forKey: "tts_customName") }
+    }
+    var customTTSUrlTemplate: String {
+        didSet { defaults.set(customTTSUrlTemplate, forKey: "tts_customUrl") }
+    }
+    var customTTSMethod: String {
+        didSet { defaults.set(customTTSMethod, forKey: "tts_customMethod") }
+    }
+    var customTTSHeaders: String {
+        didSet { defaults.set(customTTSHeaders, forKey: "tts_customHeaders") }
+    }
+    var customTTSBodyTemplate: String {
+        didSet { defaults.set(customTTSBodyTemplate, forKey: "tts_customBody") }
     }
 
     // MARK: - WebDAV 配置
@@ -186,6 +222,12 @@ final class AppSettings {
     }
     var webdavSubDir: String {
         didSet { defaults.set(webdavSubDir, forKey: "webdav_subdir") }
+    }
+    var webdavAutoBackup: Bool {
+        didSet { defaults.set(webdavAutoBackup, forKey: "webdav_autoBackup") }
+    }
+    var lastAutoBackupTimestamp: Double {
+        didSet { defaults.set(lastAutoBackupTimestamp, forKey: "webdav_lastAutoBackupTs") }
     }
 
     // MARK: - 搜索历史
@@ -250,6 +292,13 @@ final class AppSettings {
         self.headerFooterFontSize = storedChromeFont >= 10 ? storedChromeFont : 11.0
         self.tapZoneMode = defaults.integer(forKey: "reader_tapZoneMode")
         self.lockHorizontalMargins = defaults.object(forKey: "reader_lockHorizontalMargins") as? Bool ?? true
+        let storedPreload = defaults.integer(forKey: "reader_preloadChapterCount")
+        self.preloadChapterCount = [1, 3, 5].contains(storedPreload) ? storedPreload : 3
+        self.eyeCareWarmth = defaults.double(forKey: "reader_eyeCareWarmth")
+        let storedNightBright = defaults.double(forKey: "reader_nightCustomBrightness")
+        self.nightCustomBrightness = storedNightBright > 0 ? storedNightBright : 0.30
+        self.pageTurnHapticEnabled = defaults.bool(forKey: "reader_pageTurnHapticEnabled")
+        self.cacheOnlyOnWiFi = defaults.object(forKey: "cache_onlyOnWiFi") as? Bool ?? true
 
         self.hideStatusBar = defaults.object(forKey: "reader_hideStatusBar") as? Bool ?? true
         self.chineseConvertMode = defaults.integer(forKey: "reader_chineseConvertMode")
@@ -270,12 +319,22 @@ final class AppSettings {
 
         let storedRate = defaults.float(forKey: "tts_rate")
         self.ttsRate = storedRate > 0 ? storedRate : 0.52
+        let storedPitch = defaults.float(forKey: "tts_pitch")
+        self.ttsPitch = storedPitch > 0 ? storedPitch : 1.0
         self.ttsVoiceIdentifier = defaults.string(forKey: "tts_voiceId") ?? ""
+        self.customTTSEnabled = defaults.bool(forKey: "tts_customEnabled")
+        self.customTTSName = defaults.string(forKey: "tts_customName") ?? "自定义 HTTP TTS"
+        self.customTTSUrlTemplate = defaults.string(forKey: "tts_customUrl") ?? ""
+        self.customTTSMethod = defaults.string(forKey: "tts_customMethod") ?? "GET"
+        self.customTTSHeaders = defaults.string(forKey: "tts_customHeaders") ?? ""
+        self.customTTSBodyTemplate = defaults.string(forKey: "tts_customBody") ?? ""
 
         self.webdavURL = defaults.string(forKey: "webdav_url") ?? "https://dav.jianguoyun.com/dav/"
         self.webdavUsername = defaults.string(forKey: "webdav_username") ?? ""
         self.webdavPassword = defaults.string(forKey: "webdav_password") ?? ""
         self.webdavSubDir = defaults.string(forKey: "webdav_subdir") ?? "legado"
+        self.webdavAutoBackup = defaults.bool(forKey: "webdav_autoBackup")
+        self.lastAutoBackupTimestamp = defaults.double(forKey: "webdav_lastAutoBackupTs")
 
         self.searchHistory = defaults.stringArray(forKey: "search_history") ?? []
     }
@@ -351,6 +410,7 @@ final class AppSettings {
         headerFooterFontSize = 11.0
         tapZoneMode = 0
         lockHorizontalMargins = true
+        eyeCareWarmth = 0.0
         followSystemAppearance = true
         useCustomColors = false
         themeId = "original"

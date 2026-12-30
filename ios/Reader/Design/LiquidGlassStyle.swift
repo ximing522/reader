@@ -398,11 +398,13 @@ extension View {
         modifier(ContentSurfaceCardModifier(cornerRadius: cornerRadius, padding: padding))
     }
 
-    /// 全 App 统一 Apple Books 列表样式（透明底色直接承接 NeutralPageBackground，彻底消除各页灰白割裂）
+    /// 全 App 统一 Apple Books 列表样式（原生安全区传播 + 底部预留 28pt 防 iOS 26/27 悬浮 Liquid Glass 标签栏遮挡）
     func appleBooksListSurface() -> some View {
         self
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .background(NeutralPageBackground())
+            .contentMargins(.bottom, 28, for: .scrollContent)
     }
 
     /// 全 App 统一 iOS 27 弹窗样式（大圆角 + 顶部拖拽指示条 + 统一 iOS 蓝主题色）

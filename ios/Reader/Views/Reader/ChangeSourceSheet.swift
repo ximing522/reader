@@ -161,7 +161,7 @@ struct ChangeSourceSheet: View {
                 book.coverUrl = cover
             }
 
-            if !oldTitle.isEmpty, let matched = newChapters.first(where: { $0.title.contains(oldTitle) || oldTitle.contains($0.title) }) {
+            if let matched = Self.findBestMatchingChapter(oldTitle: oldTitle, oldIndex: oldIndex, oldTotal: book.totalChapterNum, in: newChapters) {
                 book.durChapterIndex = matched.index
                 book.durChapterTitle = matched.title
             } else {
@@ -171,11 +171,60 @@ struct ChangeSourceSheet: View {
             }
             book.durChapterPos = 0
 
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                AppLogger.storage.error("换源后保存书籍状态失败: \(error.localizedDescription, privacy: .public)")
+            }
             onSwitched?()
             dismiss()
         } catch {
             statusText = "换源失败：\(error.localizedDescription)"
         }
+    }
+
+    /// 精准对齐相同章节（1. 归一化标题精确/包含匹配 → 2. 章节序号匹配 → 3. 按比例/原索引兜底）
+    private static func findBestMatchingChapter(
+        oldTitle: String,
+        oldIndex: Int,
+        oldTotal: Int,
+        in newChapters: [ParsedChapter]
+    ) -> ParsedChapter? {
+        guard !newChapters.isEmpty else { return nil }
+        let normOld = normalizeTitle(oldTitle)
+        if !normOld.isEmpty {
+            if let exact = newChapters.first(where: { normalizeTitle($0.title) == normOld }) {
+                return exact
+            }
+            if let contains = newChapters.first(where: {
+                let n = normalizeTitle($0.title)
+                return !n.isEmpty && (n.contains(normOld) || normOld.contains(n))
+            }) {
+                return contains
+            }
+            if let num = extractChapterNumber(from: oldTitle),
+               let byNum = newChapters.first(where: { extractChapterNumber(from: $0.title) == num }) {
+                return byNum
+            }
+        }
+        if oldTotal > 0 {
+            let ratio = Double(oldIndex) / Double(max(oldTotal - 1, 1))
+            let target = Int(round(ratio * Double(newChapters.count - 1)))
+            return newChapters[min(max(target, 0), newChapters.count - 1)]
+        }
+        return newChapters[min(max(oldIndex, 0), newChapters.count - 1)]
+    }
+
+    private static func normalizeTitle(_ title: String) -> String {
+        let strip = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
+        return title.unicodeScalars.filter { !strip.contains($0) }.map(String.init).joined().lowercased()
+    }
+
+    private static func extractChapterNumber(from title: String) -> String? {
+        let pattern = #"第\s*([0-9零一二两三四五六七八九十百千万亿]+)\s*[章节回卷集部篇话]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)),
+              match.numberOfRanges > 1 else { return nil }
+        return (title as NSString).substring(with: match.range(at: 1))
     }
 }

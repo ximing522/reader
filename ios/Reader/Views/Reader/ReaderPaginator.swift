@@ -14,6 +14,7 @@ struct ReaderPageChromeConfig: Sendable, Equatable {
     let showHeaderFooterDivider: Bool
     let headerFooterFontSize: CGFloat
     let tapZoneMode: Int
+    let hapticEnabled: Bool
 }
 
 extension ReaderPageChromeConfig {
@@ -30,6 +31,7 @@ extension ReaderPageChromeConfig {
         self.showHeaderFooterDivider = settings.showHeaderFooterDivider
         self.headerFooterFontSize = CGFloat(settings.headerFooterFontSize)
         self.tapZoneMode = settings.tapZoneMode
+        self.hapticEnabled = settings.pageTurnHapticEnabled
     }
 }
 
@@ -53,6 +55,7 @@ struct ReaderTypographySnapshot: Sendable, Hashable {
     let titleBottomSpacing: Double
     let showHeader: Bool
     let showFooter: Bool
+    let headerFooterFontSize: Double
     let textHex: String
 }
 
@@ -77,6 +80,7 @@ extension ReaderTypographySnapshot {
         self.titleBottomSpacing = settings.titleBottomSpacing
         self.showHeader = settings.showHeader
         self.showFooter = settings.showFooter
+        self.headerFooterFontSize = settings.headerFooterFontSize
         self.textHex = (resolvedTheme ?? settings.activeTheme).textHex
     }
 }
@@ -116,12 +120,13 @@ enum ReaderPaginator {
         let topInset = CGFloat(config.marginTop)
         let bottomInset = CGFloat(config.marginBottom)
 
-        // 按是否显示页眉/页脚动态计算正文容器高度，避免文字被裁剪或留白过多
-        let headerReserve: CGFloat = config.showHeader ? 34 : 8
-        let footerReserve: CGFloat = config.showFooter ? 34 : 8
-        let safeReserve: CGFloat = 40
+        // 适配全尺寸 iPhone（含 iPhone 17 动态岛安全区）：viewportSize 已是安全区内部高度，
+        // 严禁重复扣减安全区，按实际页眉/页脚与边距精确计算正文排版容器高度，使正文占比对齐 Apple Books（约 88~90%）
+        let chromeLineH = CGFloat(max(config.headerFooterFontSize, 10)) + 6
+        let headerReserve: CGFloat = config.showHeader ? (chromeLineH + max(4, topInset * 0.45)) : max(4, topInset * 0.6)
+        let footerReserve: CGFloat = config.showFooter ? (chromeLineH + max(4, bottomInset * 0.45)) : max(4, bottomInset * 0.6)
         let textWidth = max(120, viewportSize.width - leftInset - rightInset)
-        let textHeight = max(160, viewportSize.height - safeReserve - headerReserve - footerReserve - topInset - bottomInset)
+        let textHeight = max(200, viewportSize.height - headerReserve - footerReserve - 6)
         let containerSize = CGSize(width: textWidth, height: textHeight)
 
         let family = ReaderFontFamily(rawValue: config.fontFamilyRaw) ?? .system

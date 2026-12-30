@@ -76,6 +76,26 @@ final class ImageCacheService: @unchecked Sendable {
         }
     }
 
+    /// 统计封面图片磁盘缓存总大小（字节）
+    func diskCacheSizeBytes() async -> Int64 {
+        let dir = cacheDir
+        return await Task.detached(priority: .utility) {
+            guard let enumerator = FileManager.default.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { return 0 }
+            var total: Int64 = 0
+            for case let fileURL as URL in enumerator {
+                if let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+                   let size = values.fileSize {
+                    total += Int64(size)
+                }
+            }
+            return total
+        }.value
+    }
+
     /// 后台预热一批封面缩略图至 L1 内存缓存（限 4 并发低优先级，让书架与搜索结果滚入视口前零闪烁直接命中）
     func prefetch(sources: [String], maxPixelSize: CGFloat = 320) {
         let pending = sources

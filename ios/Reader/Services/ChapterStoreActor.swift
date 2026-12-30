@@ -210,6 +210,22 @@ actor ChapterStoreActor {
         try? modelContext.save()
     }
 
+    /// 后台统计在线章节离线缓存文本总占用字节数
+    func cachedContentSizeBytes() -> Int64 {
+        var descriptor = FetchDescriptor<BookChapter>(
+            predicate: #Predicate<BookChapter> { $0.isDownloaded }
+        )
+        descriptor.propertiesToFetch = [\.cachedContent]
+        let rows = (try? modelContext.fetch(descriptor)) ?? []
+        var total: Int64 = 0
+        for row in rows {
+            if let content = row.cachedContent {
+                total += Int64(content.utf8.count)
+            }
+        }
+        return total
+    }
+
     /// 后台清除单本书或全库在线缓存正文
     func clearCache(bookUrl: String? = nil) -> Int {
         let rows: [BookChapter]

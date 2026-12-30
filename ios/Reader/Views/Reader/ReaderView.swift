@@ -23,21 +23,24 @@ struct ReaderView: View {
     @State private var currentPageIndex: Int = 0
     @State private var viewportSize: CGSize = UIScreen.main.bounds.size
 
-    // 后台分页、防竞态切章门禁与真正 LRU 预排版缓存（按 bookUrl+chapterUrl+title+signature 隔离，杜绝串章）
+    // 后台分页、防竞态切章门禁、多章静默预加载与真正 LRU 预排版缓存（杜绝切章转圈与串章）
     @State private var chapterLoadTask: Task<Void, Never>? = nil
     @State private var chapterLoadGate = ChapterLoadGate()
     @State private var paginateTask: Task<Void, Never>? = nil
-    @State private var prefetchedChapterCache = LRUCache<ChapterPrefetchKey, PrefetchedChapterEntry>(capacity: 8)
+    @State private var prefetchTask: Task<Void, Never>? = nil
+    @State private var prefetchedChapterCache = LRUCache<ChapterPrefetchKey, PrefetchedChapterEntry>(capacity: 12)
 
     @State private var isLoading: Bool = false
     @State private var errorMessage: String? = nil
     @State private var showHUD: Bool = false
+    @State private var isScrubbingChapter: Bool = false
 
     @State private var isAutoPaging: Bool = false
     @State private var autoPageTask: Task<Void, Never>? = nil
 
     @State private var showChapterList: Bool = false
     @State private var showSettingsSheet: Bool = false
+    @State private var showTTSSettingsSheet: Bool = false
     @State private var showChangeSource: Bool = false
     @State private var showBookSearch: Bool = false
     @State private var showReplaceRules: Bool = false
@@ -93,7 +96,7 @@ struct ReaderView: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                                 if !book.isLocal {
-                                    Button("切换书源") { showChangeSource = true }
+                                    Button("智能推荐换源") { showChangeSource = true }
                                         .buttonStyle(.bordered)
                                 }
                             }
@@ -161,23 +164,42 @@ struct ReaderView: View {
                 VStack {
                     topGlassHUD
                     Spacer()
+                    if isScrubbingChapter, let previewChap = currentChapter {
+                        Text(previewChap.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .liquidGlassCapsule(variant: .regular)
+                            .padding(.bottom, 8)
+                    }
                     bottomGlassHUD
                 }
                 .transition(.opacity)
+            }
+
+            // 护眼暖色温柔和滤镜（不拦截触摸事件）
+            if settings.eyeCareWarmth > 0.01 {
+                Color(red: 1.0, green: 0.72, blue: 0.30)
+                    .opacity(settings.eyeCareWarmth * 0.35)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
         }
         .statusBarHidden(settings.hideStatusBar && !showHUD)
         .preferredColorScheme(settings.followSystemAppearance ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
-            if !settings.followSystemBrightness {
-                UIScreen.main.brightness = CGFloat(settings.customBrightness)
-            }
+            applyBrightness(for: theme)
             setupTTSCallbacks()
+        }
+        .onChange(of: theme.isDark) { _, _ in
+            applyBrightness(for: activeResolvedTheme)
         }
         .onDisappear {
             chapterLoadTask?.cancel()
             paginateTask?.cancel()
+            prefetchTask?.cancel()
             stopAutoPaging()
             UIApplication.shared.isIdleTimerDisabled = false
             saveReadingProgress()
@@ -205,6 +227,18 @@ struct ReaderView: View {
                 prefetchedChapterCache.removeAll()
                 scheduleRepaginate(debounceMs: 35)
             }
+        }
+        .sheet(isPresented: $showTTSSettingsSheet) {
+            NavigationStack {
+                CustomTTSSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showTTSSettingsSheet = false }
+                                .fontWeight(.semibold)
+                        }
+                    }
+            }
+            .appleBooksSheetStyle()
         }
         .sheet(isPresented: $showChangeSource) {
             ChangeSourceSheet(book: book) {
@@ -306,12 +340,14 @@ struct ReaderView: View {
                 chrome: chrome,
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
+                activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
                 },
                 onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
-                onReachNextChapter: { goNextChapter() }
+                onReachNextChapter: { goNextChapter() },
+                onHighlightSelection: { quote in saveHighlightQuote(quote) }
             )
 
         case .none:
@@ -322,12 +358,14 @@ struct ReaderView: View {
                 chrome: chrome,
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
+                activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
                 },
                 onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
-                onReachNextChapter: { goNextChapter() }
+                onReachNextChapter: { goNextChapter() },
+                onHighlightSelection: { quote in saveHighlightQuote(quote) }
             )
 
         case .slide, .curl:
@@ -341,12 +379,14 @@ struct ReaderView: View {
                 layoutSignature: effectiveLayoutSignature,
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
+                activeTTSParagraph: tts.isSpeaking ? tts.activeParagraphText : nil,
                 onTapCenter: {
                     if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
                 },
                 onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
-                onReachNextChapter: { goNextChapter() }
+                onReachNextChapter: { goNextChapter() },
+                onHighlightSelection: { quote in saveHighlightQuote(quote) }
             )
             .id(settings.pageTurnMode)
         }
@@ -431,20 +471,14 @@ struct ReaderView: View {
                     Label(book.useReplaceRule ? "关闭本书替换净化" : "开启本书替换净化", systemImage: "checkmark.circle")
                 }
                 if !book.isLocal, let source = bookSource {
-                    Button {
-                        BookCacheManager.shared.downloadChapters(
-                            bookUrl: book.bookUrl,
-                            bookName: book.name,
-                            chapters: chapters,
-                            source: source,
-                            fromIndex: currentChapterIndex,
-                            count: 50,
-                            modelContainer: modelContext.container
-                        )
-                        showToast("已开始后台缓存后续 50 章")
-                    } label: {
-                        Label("缓存后续 50 章", systemImage: "arrow.down.circle")
+                    Menu("离线缓存章节") {
+                        Button("缓存后续 50 章") { startOfflineCache(source: source, count: 50) }
+                        Button("缓存后续 100 章") { startOfflineCache(source: source, count: 100) }
+                        Button("缓存全书剩余章节") { startOfflineCache(source: source, count: nil) }
                     }
+                }
+                Button { showTTSSettingsSheet = true } label: {
+                    Label("听书与自定义 TTS 设置", systemImage: "waveform.and.mic")
                 }
             } label: {
                 Image(systemName: "ellipsis")
@@ -480,6 +514,7 @@ struct ReaderView: View {
                     in: 0...Double(max(chapters.count - 1, 1)),
                     step: 1
                 ) { editing in
+                    isScrubbingChapter = editing
                     if !editing {
                         requestChapterLoad(at: currentChapterIndex)
                     }
@@ -543,14 +578,29 @@ struct ReaderView: View {
                 Text(tts.activeParagraphText.isEmpty ? "正在朗读…" : tts.activeParagraphText)
                     .font(.caption)
                     .lineLimit(1)
-                if let timerLabel = tts.sleepTimerLabel {
-                    Text("定时关闭：\(timerLabel)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(tts.activeEngineLabel)
+                        .font(.caption2)
+                        .foregroundStyle(Color.accentColor)
+                    if let timerLabel = tts.sleepTimerLabel {
+                        Text("定时 \(timerLabel)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else if let notice = tts.statusNotice {
+                        Text(notice)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    }
                 }
             }
 
             Spacer()
+
+            Button { showTTSSettingsSheet = true } label: {
+                Image(systemName: "slider.horizontal.3").font(.subheadline)
+            }
+            .accessibilityLabel("配置听书语速与自定义 TTS")
 
             Menu {
                 Button("不定时") { tts.setSleepTimer(minutes: 0) }
@@ -860,20 +910,22 @@ struct ReaderView: View {
         }
     }
 
-    /// 后台预加载 + 预排版下一章，让翻到下一章时做到 0ms 零卡顿瞬切
+    /// 后台静默多章预加载 + 预排版（支持 1 / 3 / 5 章前瞻 + 上一章，失败静默绝不影响当前阅读，切章 0ms 不转圈）
     private func prefetchNextChapter(after index: Int) {
-        let nextIndex = index + 1
-        guard chapters.indices.contains(nextIndex) else { return }
-        let sig = effectiveLayoutSignature
-        let nextChap = chapters[nextIndex]
-        let nextKey = ChapterPrefetchKey(
-            bookUrl: book.bookUrl,
-            chapterUrl: nextChap.url,
-            chapterTitle: nextChap.title,
-            layoutSignature: sig
-        )
-        if prefetchedChapterCache.get(nextKey) != nil { return }
+        prefetchTask?.cancel()
+        let aheadCount = max(1, min(settings.preloadChapterCount, 5))
+        var targetIndices: [Int] = []
+        for step in 1...aheadCount {
+            let idx = index + step
+            if chapters.indices.contains(idx) { targetIndices.append(idx) }
+        }
+        if index - 1 >= 0 && chapters.indices.contains(index - 1) {
+            targetIndices.append(index - 1)
+        }
+        guard !targetIndices.isEmpty else { return }
 
+        let sig = effectiveLayoutSignature
+        let snapshotChapters = targetIndices.map { (index: $0, chapter: chapters[$0], nextUrl: chapters.indices.contains($0 + 1) ? chapters[$0 + 1].url : nil) }
         let container = modelContext.container
         let isLocal = book.isLocal
         let localURL = book.localFileURL
@@ -881,7 +933,6 @@ struct ReaderView: View {
         let charset = book.charset
         let bookUrl = book.bookUrl
         let source = bookSource
-        let afterNextUrl = chapters.indices.contains(nextIndex + 1) ? chapters[nextIndex + 1].url : nil
         let rules = replaceRules.map { $0.toSnapshot() }
         let bookName = book.name
         let bookOrigin = book.origin
@@ -890,65 +941,136 @@ struct ReaderView: View {
         let config = ReaderTypographySnapshot(from: settings, resolvedTheme: activeResolvedTheme)
         let size = viewportSize
 
-        Task.detached(priority: .utility) {
-            let rawText: String?
-            if isLocal {
-                rawText = try? LocalBookImporter.loadLocalChapterContent(
-                    localFileURL: localURL,
-                    localExtension: localExt,
-                    charset: charset,
-                    chapter: nextChap
-                )
-            } else {
-                let chapterActor = ChapterStoreActor(modelContainer: container)
-                if let cached = await chapterActor.fetchCachedContent(
+        prefetchTask = Task.detached(priority: .utility) {
+            let chapterActor = ChapterStoreActor(modelContainer: container)
+            for target in snapshotChapters {
+                if Task.isCancelled { break }
+                let targetKey = ChapterPrefetchKey(
                     bookUrl: bookUrl,
-                    chapterIndex: nextIndex,
-                    expectedUrl: nextChap.url,
-                    expectedTitle: nextChap.title
-                ), !cached.isEmpty {
-                    rawText = cached
-                } else if let source, let fetched = try? await WebBookService.shared.fetchChapterContent(
-                    chapterUrl: nextChap.url,
-                    baseUrl: nextChap.baseUrl,
-                    source: source,
-                    nextChapterUrl: afterNextUrl
-                ) {
-                    await chapterActor.saveCachedContent(
-                        bookUrl: bookUrl,
-                        chapterIndex: nextIndex,
-                        chapterUrl: nextChap.url,
-                        chapterTitle: nextChap.title,
-                        content: fetched
-                    )
-                    rawText = fetched
-                } else {
-                    rawText = nil
-                }
-            }
-
-            guard let rawText, !rawText.isEmpty, !CharsetDecoder.looksCorrupted(rawText) else { return }
-            let purifiedBody = ContentPurifier.purify(
-                rawText, bookName: bookName, bookOrigin: bookOrigin,
-                rules: rules, isTitle: false, useReplaceRule: useReplace, chineseConvertMode: convertMode
-            )
-            let purifiedTitle = ContentPurifier.purify(
-                nextChap.title, bookName: bookName, bookOrigin: bookOrigin,
-                rules: rules, isTitle: true, useReplaceRule: useReplace, chineseConvertMode: convertMode
-            )
-            let prePages = ReaderPaginator.paginate(
-                chapterTitle: purifiedTitle, bodyText: purifiedBody, viewportSize: size, config: config
-            )
-
-            await MainActor.run {
-                self.prefetchedChapterCache.set(
-                    PrefetchedChapterEntry(raw: rawText, purified: purifiedBody, pages: prePages),
-                    forKey: nextKey
+                    chapterUrl: target.chapter.url,
+                    chapterTitle: target.chapter.title,
+                    layoutSignature: sig
                 )
-                if self.chapters.indices.contains(nextIndex) && self.chapters[nextIndex].url == nextChap.url {
-                    self.chapters[nextIndex].isDownloaded = true
+                let alreadyCached = await MainActor.run {
+                    self.prefetchedChapterCache.get(targetKey) != nil
+                }
+                if alreadyCached { continue }
+
+                let rawText: String?
+                if isLocal {
+                    rawText = try? LocalBookImporter.loadLocalChapterContent(
+                        localFileURL: localURL,
+                        localExtension: localExt,
+                        charset: charset,
+                        chapter: target.chapter
+                    )
+                } else {
+                    if let cached = await chapterActor.fetchCachedContent(
+                        bookUrl: bookUrl,
+                        chapterIndex: target.index,
+                        expectedUrl: target.chapter.url,
+                        expectedTitle: target.chapter.title
+                    ), !cached.isEmpty {
+                        rawText = cached
+                    } else if let source {
+                        do {
+                            let fetched = try await WebBookService.shared.fetchChapterContent(
+                                chapterUrl: target.chapter.url,
+                                baseUrl: target.chapter.baseUrl,
+                                source: source,
+                                nextChapterUrl: target.nextUrl
+                            )
+                            await chapterActor.saveCachedContent(
+                                bookUrl: bookUrl,
+                                chapterIndex: target.index,
+                                chapterUrl: target.chapter.url,
+                                chapterTitle: target.chapter.title,
+                                content: fetched
+                            )
+                            rawText = fetched
+                        } catch {
+                            // 预加载失败仅记日志，绝不打断或提示干扰当前阅读
+                            AppLogger.reader.debug("后台预加载第 \(target.index) 章失败（已忽略）: \(error.localizedDescription, privacy: .public)")
+                            rawText = nil
+                        }
+                    } else {
+                        rawText = nil
+                    }
+                }
+
+                guard !Task.isCancelled, let rawText, !rawText.isEmpty, !CharsetDecoder.looksCorrupted(rawText) else {
+                    continue
+                }
+
+                let purifiedBody = ContentPurifier.purify(
+                    rawText, bookName: bookName, bookOrigin: bookOrigin,
+                    rules: rules, isTitle: false, useReplaceRule: useReplace, chineseConvertMode: convertMode
+                )
+                let purifiedTitle = ContentPurifier.purify(
+                    target.chapter.title, bookName: bookName, bookOrigin: bookOrigin,
+                    rules: rules, isTitle: true, useReplaceRule: useReplace, chineseConvertMode: convertMode
+                )
+                let prePages = ReaderPaginator.paginate(
+                    chapterTitle: purifiedTitle, bodyText: purifiedBody, viewportSize: size, config: config
+                )
+
+                guard !Task.isCancelled else { break }
+                await MainActor.run {
+                    self.prefetchedChapterCache.set(
+                        PrefetchedChapterEntry(raw: rawText, purified: purifiedBody, pages: prePages),
+                        forKey: targetKey
+                    )
+                    if self.chapters.indices.contains(target.index) && self.chapters[target.index].url == target.chapter.url {
+                        self.chapters[target.index].isDownloaded = true
+                    }
                 }
             }
+        }
+    }
+
+    private func applyBrightness(for theme: ReaderTheme) {
+        guard !settings.followSystemBrightness else { return }
+        UIScreen.main.brightness = CGFloat(theme.isDark ? settings.nightCustomBrightness : settings.customBrightness)
+    }
+
+    private func startOfflineCache(source: LegadoBookSource, count: Int?) {
+        let started = BookCacheManager.shared.downloadChapters(
+            bookUrl: book.bookUrl,
+            bookName: book.name,
+            chapters: chapters,
+            source: source,
+            fromIndex: currentChapterIndex,
+            count: count,
+            modelContainer: modelContext.container
+        )
+        if !started {
+            showToast("已开启「仅 Wi-Fi 缓存」，当前非 Wi-Fi 网络已暂停下载")
+        } else {
+            let label = count.map { "后续 \($0) 章" } ?? "全书剩余章节"
+            showToast("已开始后台缓存\(label)")
+        }
+    }
+
+    private func saveHighlightQuote(_ quote: String) {
+        let trimmed = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let pos = pages.indices.contains(currentPageIndex) ? pages[currentPageIndex].charRange.location : 0
+        modelContext.insert(BookmarkRecord(
+            bookUrl: book.bookUrl,
+            bookName: book.name,
+            bookAuthor: book.author,
+            chapterIndex: currentChapterIndex,
+            chapterTitle: currentChapter?.title ?? "第 \(currentChapterIndex + 1) 章",
+            chapterPos: pos,
+            quoteText: String(trimmed.prefix(160)),
+            note: "阅读划线摘录"
+        ))
+        do {
+            try modelContext.save()
+            showToast("已划线并存入书签笔记")
+        } catch {
+            AppLogger.storage.error("保存划线笔记失败: \(error.localizedDescription, privacy: .public)")
+            showToast("保存失败：\(error.localizedDescription)")
         }
     }
 

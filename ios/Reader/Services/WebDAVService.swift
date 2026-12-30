@@ -133,9 +133,95 @@ struct LegadoBookGroupDTO: Codable {
     var show: Bool?
 }
 
+/// 备份恢复前预览统计（避免盲目覆盖本地书架/书源/书签数据）
+struct BackupPreviewSummary: Sendable {
+    var booksCount: Int
+    var sourcesCount: Int
+    var rulesCount: Int
+    var bookmarksCount: Int
+    var groupsCount: Int
+
+    var descriptionText: String {
+        "将合并恢复：书架 \(booksCount) 本、书源 \(sourcesCount) 个、净化规则 \(rulesCount) 条、书签 \(bookmarksCount) 条、分组 \(groupsCount) 个。已存在书架书籍将保留并同步最新阅读进度。"
+    }
+}
+
 /// 兼容安卓 Legado 备份包（bookshelf.json / bookSource.json / replaceRule.json / bookmark.json / bookGroup.json）的本地与云端打包恢复工具
 @MainActor
 enum BackupManager {
+    /// 恢复前解压并预览备份包内容统计，不修改任何数据库记录
+    static func previewBackupZIP(data: Data) throws -> BackupPreviewSummary {
+        let zipURL = FileManager.default.temporaryDirectory.appendingPathComponent("preview_\(UUID().uuidString).zip")
+        let extractDir = FileManager.default.temporaryDirectory.appendingPathComponent("preview_dir_\(UUID().uuidString)", isDirectory: true)
+        try data.write(to: zipURL)
+        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: zipURL)
+            try? FileManager.default.removeItem(at: extractDir)
+        }
+        try FileManager.default.unzipItem(at: zipURL, to: extractDir)
+
+        var summary = BackupPreviewSummary(booksCount: 0, sourcesCount: 0, rulesCount: 0, bookmarksCount: 0, groupsCount: 0)
+        if let d = try? Data(contentsOf: extractDir.appendingPathComponent("bookshelf.json")),
+           let arr = try? JSONDecoder().decode([LegadoBookDTO].self, from: d) {
+            summary.booksCount = arr.count
+        }
+        if let d = try? Data(contentsOf: extractDir.appendingPathComponent("bookSource.json")),
+           let ranges = try? StreamingJSONArraySplitter.splitTopLevelObjectRanges(in: d) {
+            summary.sourcesCount = ranges.count
+        }
+        if let d = try? Data(contentsOf: extractDir.appendingPathComponent("replaceRule.json")),
+           let arr = try? JSONDecoder().decode([LegadoReplaceRuleDTO].self, from: d) {
+            summary.rulesCount = arr.count
+        }
+        if let d = try? Data(contentsOf: extractDir.appendingPathComponent("bookmark.json")),
+           let arr = try? JSONDecoder().decode([LegadoBookmarkDTO].self, from: d) {
+            summary.bookmarksCount = arr.count
+        }
+        if let d = try? Data(contentsOf: extractDir.appendingPathComponent("bookGroup.json")),
+           let arr = try? JSONDecoder().decode([LegadoBookGroupDTO].self, from: d) {
+            summary.groupsCount = arr.count
+        }
+        return summary
+    }
+
+    /// 自动静默 WebDAV 备份（若已开启自动备份且距上次备份超过 6 小时）
+    static func triggerAutoBackupIfNeeded(modelContext: ModelContext) {
+        let settings = AppSettings.shared
+        guard settings.webdavAutoBackup,
+              !settings.webdavURL.isEmpty,
+              !settings.webdavUsername.isEmpty,
+              !settings.webdavPassword.isEmpty else { return }
+
+        let now = Date().timeIntervalSince1970
+        guard now - settings.lastAutoBackupTimestamp >= 6 * 3600 else { return }
+
+        guard let (zipData, fileName) = try? createBackupZIP(modelContext: modelContext) else { return }
+        let serverUrl = settings.webdavURL
+        let user = settings.webdavUsername
+        let pass = settings.webdavPassword
+        let subDir = settings.webdavSubDir
+
+        Task.detached(priority: .background) {
+            do {
+                try await WebDAVService.shared.uploadBackup(
+                    zipData: zipData,
+                    fileName: fileName,
+                    serverUrl: serverUrl,
+                    username: user,
+                    password: pass,
+                    subDir: subDir
+                )
+                await MainActor.run {
+                    AppSettings.shared.lastAutoBackupTimestamp = Date().timeIntervalSince1970
+                }
+                AppLogger.backup.info("WebDAV 自动备份成功: \(fileName, privacy: .public)")
+            } catch {
+                AppLogger.backup.error("WebDAV 自动备份失败: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
     static func createBackupFileURL(modelContext: ModelContext) throws -> URL {
         let (data, fileName) = try createBackupZIP(modelContext: modelContext)
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)

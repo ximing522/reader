@@ -1,13 +1,20 @@
 import SwiftUI
 import UIKit
 
-/// 页脚附加信息与点击区域解析工具（对齐 Legado TipConfig + 点击区域自定义）
+/// 页脚附加信息、点击区域与轻震动辅助（对齐 Legado TipConfig + 点击区域自定义）
 enum ReaderChromeFormatter {
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
         return f
     }()
+
+    @MainActor
+    static func triggerPageTurnHaptic(enabled: Bool) {
+        guard enabled else { return }
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred(intensity: 0.55)
+    }
 
     @MainActor
     static func leftFooterText(progressText: String, chrome: ReaderPageChromeConfig) -> String {
@@ -32,7 +39,7 @@ enum ReaderChromeFormatter {
         case next
     }
 
-    /// 0: 经典左右翻页 | 1: 单手全屏点击下一页（顶部/中上 30% 呼出菜单） | 2: 左手习惯（左侧下一页/右侧上一页）
+    /// 0: 经典左右翻页 | 1: 单手全屏点击下一页（中上区域呼出菜单） | 2: 左手习惯（左下一页/右上一页）
     static func resolveTap(location: CGPoint, in size: CGSize, mode: Int) -> TapAction {
         let w = max(size.width, 1)
         let h = max(size.height, 1)
@@ -60,10 +67,83 @@ enum ReaderChromeFormatter {
             }
         }
     }
+
+    /// 听读同步高亮：将当前朗读段落在当前页 NSAttributedString 中叠加上柔和 iOS 蓝底色
+    static func applyTTSHighlight(to attr: NSAttributedString, activeParagraph: String?) -> NSAttributedString {
+        guard let active = activeParagraph?.trimmingCharacters(in: .whitespacesAndNewlines),
+              active.count >= 4 else {
+            return attr
+        }
+        let fullStr = attr.string as NSString
+        let needle = String(active.prefix(24))
+        let range = fullStr.range(of: needle)
+        guard range.location != NSNotFound else { return attr }
+
+        let lineRange = fullStr.paragraphRange(for: range)
+        let mutable = NSMutableAttributedString(attributedString: attr)
+        mutable.addAttribute(
+            .backgroundColor,
+            value: UIColor.systemBlue.withAlphaComponent(0.16),
+            range: lineRange
+        )
+        return mutable
+    }
+}
+
+/// 支持长按选字、系统复制/查词、以及自定义「划线并存笔记」菜单项的阅读正文 UITextView
+final class SelectableReaderTextView: UITextView {
+    var onHighlightSelection: ((String) -> Void)?
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        backgroundColor = .clear
+        isEditable = false
+        isSelectable = true
+        isScrollEnabled = false
+        textContainerInset = .zero
+        textContainer.lineFragmentPadding = 0
+        tintColor = .systemBlue
+        delegate = self
+    }
+}
+
+extension SelectableReaderTextView: UITextViewDelegate {
+    func textView(
+        _ textView: UITextView,
+        editMenuForTextIn range: NSRange,
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        guard range.length > 0,
+              let full = textView.text as NSString?,
+              range.location + range.length <= full.length else {
+            return UIMenu(children: suggestedActions)
+        }
+        let selected = full.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !selected.isEmpty else {
+            return UIMenu(children: suggestedActions)
+        }
+        let highlightAction = UIAction(
+            title: "划线存笔记",
+            image: UIImage(systemName: "highlighter")
+        ) { [weak self] _ in
+            self?.onHighlightSelection?(selected)
+            self?.selectedTextRange = nil
+        }
+        return UIMenu(children: [highlightAction] + suggestedActions)
+    }
 }
 
 /// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`）
-/// 修复 UIKit `viewControllerAfter/Before` 预取导致提前串章/连跳两章的隐患：仅在边界完成有效拖拽手势或点击翻页区时切章。
+/// 仅在边界完成有效拖拽或点击翻页区时切章，杜绝 UIKit 预取串章，支持长按选字查词划线与听读同步高亮。
 struct ReaderPageViewController: UIViewControllerRepresentable {
     let chapterIndex: Int
     let pages: [ReaderPage]
@@ -74,10 +154,12 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     let layoutSignature: String
     let bookName: String
     let chapterProgressText: String
+    let activeTTSParagraph: String?
 
     let onTapCenter: () -> Void
     let onReachPreviousChapter: () -> Void
     let onReachNextChapter: () -> Void
+    let onHighlightSelection: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -98,7 +180,6 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
         tap.delegate = context.coordinator
         pvc.view.addGestureRecognizer(tap)
 
-        // 边界跨章滑动手势：仅在已处于首/尾页且用户真正完成有效水平滑动后触发切章，彻底杜绝 UIKit 预取误切章与串章
         let edgePan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleEdgePan(_:)))
         edgePan.cancelsTouchesInView = false
         edgePan.delegate = context.coordinator
@@ -134,6 +215,9 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
                     direction: direction,
                     animated: sameChapter && abs(safeIndex - currentVC.pageIndex) == 1
                 )
+            } else {
+                // 听读同步高亮局部原地刷新，不重建控制器
+                currentVC.updateTTSHighlight(activeTTSParagraph)
             }
         } else if let newVC = context.coordinator.viewController(at: safeIndex) {
             pvc.setViewControllers([newVC], direction: .forward, animated: false)
@@ -163,7 +247,9 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
                 chrome: parent.chrome,
                 layoutSignature: parent.layoutSignature,
                 bookName: parent.bookName,
-                chapterProgressText: parent.chapterProgressText
+                chapterProgressText: parent.chapterProgressText,
+                activeTTSParagraph: parent.activeTTSParagraph,
+                onHighlightSelection: parent.onHighlightSelection
             )
         }
 
@@ -194,7 +280,10 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
             guard completed,
                   let vc = pageViewController.viewControllers?.first as? SinglePageContentViewController,
                   vc.chapterIndex == parent.chapterIndex else { return }
-            DispatchQueue.main.async { self.parent.currentPageIndex = vc.pageIndex }
+            DispatchQueue.main.async {
+                ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
+                self.parent.currentPageIndex = vc.pageIndex
+            }
         }
 
         @objc func handleEdgePan(_ gesture: UIPanGestureRecognizer) {
@@ -209,25 +298,40 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
 
             if isAtLastPage && (translation.x < -55 || (translation.x < -22 && velocity.x < -480)) {
                 lastEdgeChapterSwitchAt = Date()
-                DispatchQueue.main.async { self.parent.onReachNextChapter() }
+                DispatchQueue.main.async {
+                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
+                    self.parent.onReachNextChapter()
+                }
             } else if isAtFirstPage && (translation.x > 55 || (translation.x > 22 && velocity.x > 480)) {
                 lastEdgeChapterSwitchAt = Date()
-                DispatchQueue.main.async { self.parent.onReachPreviousChapter() }
+                DispatchQueue.main.async {
+                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: self.parent.chrome.hapticEnabled)
+                    self.parent.onReachPreviousChapter()
+                }
             }
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view else { return }
+            // 若用户当前正在长按选字，点击仅取消选区不误翻页
+            if let currentVC = pageViewController?.viewControllers?.first as? SinglePageContentViewController,
+               currentVC.hasActiveTextSelection {
+                currentVC.clearTextSelection()
+                return
+            }
+
             let loc = gesture.location(in: view)
             let action = ReaderChromeFormatter.resolveTap(location: loc, in: view.bounds.size, mode: parent.chrome.tapZoneMode)
             switch action {
             case .previous:
+                ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
                 if parent.currentPageIndex > 0 {
                     parent.currentPageIndex -= 1
                 } else {
                     parent.onReachPreviousChapter()
                 }
             case .next:
+                ReaderChromeFormatter.triggerPageTurnHaptic(enabled: parent.chrome.hapticEnabled)
                 if parent.currentPageIndex + 1 < parent.pages.count {
                     parent.currentPageIndex += 1
                 } else {
@@ -240,7 +344,7 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     }
 }
 
-/// 高帧率跟手覆盖翻页视图（支持 1:1 跟手拖拽、甩动速度预测 predictedEndTranslation、动态页面投影与流畅弹簧回弹）
+/// 高帧率跟手覆盖翻页视图（支持 1:1 跟手拖拽、甩动速度预测、长按选字查词划线与听读同步高亮）
 struct CoverPageTurnView: View {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
@@ -248,10 +352,12 @@ struct CoverPageTurnView: View {
     let chrome: ReaderPageChromeConfig
     let bookName: String
     let chapterProgressText: String
+    let activeTTSParagraph: String?
 
     let onTapCenter: () -> Void
     let onReachPreviousChapter: () -> Void
     let onReachNextChapter: () -> Void
+    let onHighlightSelection: (String) -> Void
 
     @State private var dragOffset: CGFloat = 0
     @State private var isAnimatingTurn: Bool = false
@@ -263,24 +369,24 @@ struct CoverPageTurnView: View {
 
             ZStack {
                 if dragOffset < 0, pages.indices.contains(currentPageIndex + 1) {
-                    ReaderStaticPageBody(page: pages[currentPageIndex + 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText)
+                    ReaderStaticPageBody(page: pages[currentPageIndex + 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
                 }
 
                 if pages.indices.contains(currentPageIndex) {
-                    ReaderStaticPageBody(page: pages[currentPageIndex], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText)
+                    ReaderStaticPageBody(page: pages[currentPageIndex], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
                         .offset(x: dragOffset < 0 ? dragOffset : 0)
                         .shadow(color: .black.opacity(dragOffset < 0 ? 0.26 * (1 - progress * 0.5) : 0), radius: 14, x: 5, y: 0)
                 }
 
                 if dragOffset > 0, pages.indices.contains(currentPageIndex - 1) {
-                    ReaderStaticPageBody(page: pages[currentPageIndex - 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText)
+                    ReaderStaticPageBody(page: pages[currentPageIndex - 1], theme: theme, chrome: chrome, bookName: bookName, chapterProgressText: chapterProgressText, activeTTSParagraph: activeTTSParagraph, onHighlightSelection: onHighlightSelection)
                         .offset(x: -width + dragOffset)
                         .shadow(color: .black.opacity(0.26 * (1 - progress * 0.4)), radius: 14, x: 5, y: 0)
                 }
             }
             .contentShape(Rectangle())
             .gesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                DragGesture(minimumDistance: 8, coordinateSpace: .local)
                     .onChanged { value in
                         guard !isAnimatingTurn else { return }
                         let tx = value.translation.width
@@ -299,6 +405,7 @@ struct CoverPageTurnView: View {
                         let threshold = width * 0.20
 
                         if tx < -threshold || predicted < -width * 0.45 {
+                            ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                             if currentPageIndex + 1 < pages.count {
                                 animatePageAdvance(to: -width, delta: 1)
                             } else {
@@ -306,6 +413,7 @@ struct CoverPageTurnView: View {
                                 onReachNextChapter()
                             }
                         } else if tx > threshold || predicted > width * 0.45 {
+                            ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                             if currentPageIndex > 0 {
                                 animatePageAdvance(to: width, delta: -1)
                             } else {
@@ -322,6 +430,7 @@ struct CoverPageTurnView: View {
                 let action = ReaderChromeFormatter.resolveTap(location: location, in: geo.size, mode: chrome.tapZoneMode)
                 switch action {
                 case .previous:
+                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                     if currentPageIndex > 0 {
                         dragOffset = 1
                         animatePageAdvance(to: width, delta: -1)
@@ -329,6 +438,7 @@ struct CoverPageTurnView: View {
                         onReachPreviousChapter()
                     }
                 case .next:
+                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                     if currentPageIndex + 1 < pages.count {
                         dragOffset = -1
                         animatePageAdvance(to: -width, delta: 1)
@@ -369,10 +479,12 @@ struct InstantPageTurnView: View {
     let chrome: ReaderPageChromeConfig
     let bookName: String
     let chapterProgressText: String
+    let activeTTSParagraph: String?
 
     let onTapCenter: () -> Void
     let onReachPreviousChapter: () -> Void
     let onReachNextChapter: () -> Void
+    let onHighlightSelection: (String) -> Void
 
     var body: some View {
         GeometryReader { geo in
@@ -383,7 +495,9 @@ struct InstantPageTurnView: View {
                         theme: theme,
                         chrome: chrome,
                         bookName: bookName,
-                        chapterProgressText: chapterProgressText
+                        chapterProgressText: chapterProgressText,
+                        activeTTSParagraph: activeTTSParagraph,
+                        onHighlightSelection: onHighlightSelection
                     )
                 } else {
                     theme.backgroundColor
@@ -395,12 +509,14 @@ struct InstantPageTurnView: View {
                     .onEnded { value in
                         let tx = value.translation.width
                         if tx < -36 {
+                            ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                             if currentPageIndex + 1 < pages.count {
                                 currentPageIndex += 1
                             } else {
                                 onReachNextChapter()
                             }
                         } else if tx > 36 {
+                            ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                             if currentPageIndex > 0 {
                                 currentPageIndex -= 1
                             } else {
@@ -413,12 +529,14 @@ struct InstantPageTurnView: View {
                 let action = ReaderChromeFormatter.resolveTap(location: location, in: geo.size, mode: chrome.tapZoneMode)
                 switch action {
                 case .previous:
+                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                     if currentPageIndex > 0 {
                         currentPageIndex -= 1
                     } else {
                         onReachPreviousChapter()
                     }
                 case .next:
+                    ReaderChromeFormatter.triggerPageTurnHaptic(enabled: chrome.hapticEnabled)
                     if currentPageIndex + 1 < pages.count {
                         currentPageIndex += 1
                     } else {
@@ -432,18 +550,22 @@ struct InstantPageTurnView: View {
     }
 }
 
-/// 统一单页 SwiftUI 渲染体（供覆盖翻页与无动画瞬切复用，精确应用四边独立边距与页眉/页脚开关）
+/// 统一单页 SwiftUI 渲染体（紧凑 Apple Books 边距占比，零底部多余留白，支持长按选字查词划线与听读高亮）
 private struct ReaderStaticPageBody: View {
     let page: ReaderPage
     let theme: ReaderTheme
     let chrome: ReaderPageChromeConfig
     let bookName: String
     let chapterProgressText: String
+    let activeTTSParagraph: String?
+    let onHighlightSelection: (String) -> Void
 
     var body: some View {
+        let renderedAttr = ReaderChromeFormatter.applyTTSHighlight(to: page.attributedText, activeParagraph: activeTTSParagraph)
+
         VStack(alignment: .leading, spacing: 0) {
             if chrome.showHeader {
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
                         .font(.system(size: chrome.headerFooterFontSize))
                         .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
@@ -454,17 +576,17 @@ private struct ReaderStaticPageBody: View {
                             .frame(height: 0.5)
                     }
                 }
-                .padding(.top, max(6, chrome.marginTop * 0.45))
-                .padding(.bottom, max(8, chrome.marginTop * 0.55))
+                .padding(.top, max(2, chrome.marginTop * 0.25))
+                .padding(.bottom, max(4, chrome.marginTop * 0.35))
             } else {
-                Spacer().frame(height: max(8, chrome.marginTop))
+                Spacer().frame(height: max(4, chrome.marginTop * 0.6))
             }
 
-            AttributedTextLabel(attributedString: page.attributedText)
+            AttributedTextLabel(attributedString: renderedAttr, onHighlightSelection: onHighlightSelection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             if chrome.showFooter {
-                VStack(spacing: 5) {
+                VStack(spacing: 3) {
                     if chrome.showHeaderFooterDivider {
                         Rectangle()
                             .fill(theme.secondaryTextColor.opacity(0.18))
@@ -478,10 +600,10 @@ private struct ReaderStaticPageBody: View {
                     .font(.system(size: chrome.headerFooterFontSize).monospacedDigit())
                     .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
                 }
-                .padding(.top, max(8, chrome.marginBottom * 0.55))
-                .padding(.bottom, max(6, chrome.marginBottom * 0.45))
+                .padding(.top, max(4, chrome.marginBottom * 0.35))
+                .padding(.bottom, max(2, chrome.marginBottom * 0.25))
             } else {
-                Spacer().frame(height: max(8, chrome.marginBottom))
+                Spacer().frame(height: max(4, chrome.marginBottom * 0.6))
             }
         }
         .padding(.leading, chrome.marginLeft)
@@ -493,24 +615,23 @@ private struct ReaderStaticPageBody: View {
 
 private struct AttributedTextLabel: UIViewRepresentable {
     let attributedString: NSAttributedString
+    let onHighlightSelection: (String) -> Void
 
-    func makeUIView(context: Context) -> UITextView {
-        let tv = UITextView()
-        tv.backgroundColor = .clear
-        tv.isEditable = false
-        tv.isSelectable = false
-        tv.isScrollEnabled = false
-        tv.textContainerInset = .zero
-        tv.textContainer.lineFragmentPadding = 0
+    func makeUIView(context: Context) -> SelectableReaderTextView {
+        let tv = SelectableReaderTextView()
+        tv.onHighlightSelection = onHighlightSelection
         return tv
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
-        uiView.attributedText = attributedString
+    func updateUIView(_ uiView: SelectableReaderTextView, context: Context) {
+        uiView.onHighlightSelection = onHighlightSelection
+        if uiView.attributedText != attributedString {
+            uiView.attributedText = attributedString
+        }
     }
 }
 
-/// 单页渲染控制器（仿真翻页与左右平滑翻页使用，记录 chapterIndex 防止跨章复用串页）
+/// 单页渲染控制器（仿真翻页与左右平滑翻页使用，紧凑 Apple Books 上下间距 + 长按选字查词划线 + 听读同步高亮）
 final class SinglePageContentViewController: UIViewController {
     let chapterIndex: Int
     let pageIndex: Int
@@ -524,6 +645,18 @@ final class SinglePageContentViewController: UIViewController {
     private let chrome: ReaderPageChromeConfig
     private let bookName: String
     private let chapterProgressText: String
+    private var activeTTSParagraph: String?
+    private let onHighlightSelection: (String) -> Void
+
+    private let textView = SelectableReaderTextView()
+
+    var hasActiveTextSelection: Bool {
+        textView.selectedRange.length > 0
+    }
+
+    func clearTextSelection() {
+        textView.selectedTextRange = nil
+    }
 
     init(
         chapterIndex: Int,
@@ -532,7 +665,9 @@ final class SinglePageContentViewController: UIViewController {
         chrome: ReaderPageChromeConfig,
         layoutSignature: String,
         bookName: String,
-        chapterProgressText: String
+        chapterProgressText: String,
+        activeTTSParagraph: String?,
+        onHighlightSelection: @escaping (String) -> Void
     ) {
         self.chapterIndex = chapterIndex
         self.page = page
@@ -545,11 +680,19 @@ final class SinglePageContentViewController: UIViewController {
         self.chrome = chrome
         self.bookName = bookName
         self.chapterProgressText = chapterProgressText
+        self.activeTTSParagraph = activeTTSParagraph
+        self.onHighlightSelection = onHighlightSelection
         super.init(nibName: nil, bundle: nil)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+
+    func updateTTSHighlight(_ newParagraph: String?) {
+        guard newParagraph != activeTTSParagraph else { return }
+        activeTTSParagraph = newParagraph
+        textView.attributedText = ReaderChromeFormatter.applyTTSHighlight(to: page.attributedText, activeParagraph: newParagraph)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -557,19 +700,13 @@ final class SinglePageContentViewController: UIViewController {
 
         let secondaryColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.74)
         let dividerColor = UIColor(hex: theme.secondaryTextHex).withAlphaComponent(0.18)
-        let safe = view.safeAreaLayoutGuide
 
-        let textView = UITextView()
-        textView.attributedText = page.attributedText
-        textView.backgroundColor = .clear
-        textView.isEditable = false
-        textView.isSelectable = false
-        textView.isScrollEnabled = false
-        textView.textContainerInset = .zero
-        textView.textContainer.lineFragmentPadding = 0
+        textView.attributedText = ReaderChromeFormatter.applyTTSHighlight(to: page.attributedText, activeParagraph: activeTTSParagraph)
+        textView.onHighlightSelection = onHighlightSelection
         textView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(textView)
 
+        // 注意：本视图位于 ReaderView 的安全区内部 GeometryReader 中，直接对齐 view 顶部/底部即可避免双重安全区大留白
         var constraints: [NSLayoutConstraint] = [
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight)
@@ -584,7 +721,7 @@ final class SinglePageContentViewController: UIViewController {
             view.addSubview(headerLabel)
 
             constraints.append(contentsOf: [
-                headerLabel.topAnchor.constraint(equalTo: safe.topAnchor, constant: max(6, chrome.marginTop * 0.45)),
+                headerLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: max(2, chrome.marginTop * 0.25)),
                 headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
                 headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight)
             ])
@@ -595,17 +732,17 @@ final class SinglePageContentViewController: UIViewController {
                 topDivider.translatesAutoresizingMaskIntoConstraints = false
                 view.addSubview(topDivider)
                 constraints.append(contentsOf: [
-                    topDivider.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 5),
+                    topDivider.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 3),
                     topDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
                     topDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
                     topDivider.heightAnchor.constraint(equalToConstant: 0.5),
-                    textView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: max(8, chrome.marginTop * 0.55))
+                    textView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: max(4, chrome.marginTop * 0.35))
                 ])
             } else {
-                constraints.append(textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: max(8, chrome.marginTop * 0.55)))
+                constraints.append(textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: max(4, chrome.marginTop * 0.35)))
             }
         } else {
-            constraints.append(textView.topAnchor.constraint(equalTo: safe.topAnchor, constant: max(8, chrome.marginTop)))
+            constraints.append(textView.topAnchor.constraint(equalTo: view.topAnchor, constant: max(4, chrome.marginTop * 0.6)))
         }
 
         if chrome.showFooter {
@@ -624,12 +761,12 @@ final class SinglePageContentViewController: UIViewController {
             view.addSubview(footerLeft)
             view.addSubview(footerRight)
 
-            let bottomPad = max(6, chrome.marginBottom * 0.45)
+            let bottomPad = max(2, chrome.marginBottom * 0.25)
             constraints.append(contentsOf: [
                 footerLeft.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
-                footerLeft.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad),
+                footerLeft.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -bottomPad),
                 footerRight.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
-                footerRight.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -bottomPad)
+                footerRight.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -bottomPad)
             ])
 
             if chrome.showHeaderFooterDivider {
@@ -638,17 +775,17 @@ final class SinglePageContentViewController: UIViewController {
                 bottomDivider.translatesAutoresizingMaskIntoConstraints = false
                 view.addSubview(bottomDivider)
                 constraints.append(contentsOf: [
-                    bottomDivider.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -5),
+                    bottomDivider.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -3),
                     bottomDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
                     bottomDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
                     bottomDivider.heightAnchor.constraint(equalToConstant: 0.5),
-                    textView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -max(8, chrome.marginBottom * 0.55))
+                    textView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -max(4, chrome.marginBottom * 0.35))
                 ])
             } else {
-                constraints.append(textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -max(8, chrome.marginBottom * 0.55)))
+                constraints.append(textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -max(4, chrome.marginBottom * 0.35)))
             }
         } else {
-            constraints.append(textView.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -max(8, chrome.marginBottom)))
+            constraints.append(textView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -max(4, chrome.marginBottom * 0.6)))
         }
 
         NSLayoutConstraint.activate(constraints)

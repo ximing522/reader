@@ -38,4 +38,26 @@ final class ChapterLoadConcurrencyTests: XCTestCase {
         // 不同排版签名键完全隔离，不串缓存
         XCTAssertNil(cache.get(k1OtherSig))
     }
+
+    func testCustomTTSRequestTemplateSubstitution() throws {
+        let settings = AppSettings.shared
+        let prevUrl = settings.customTTSUrlTemplate
+        let prevMethod = settings.customTTSMethod
+        let prevBody = settings.customTTSBodyTemplate
+        defer {
+            settings.customTTSUrlTemplate = prevUrl
+            settings.customTTSMethod = prevMethod
+            settings.customTTSBodyTemplate = prevBody
+        }
+
+        settings.customTTSMethod = "POST"
+        settings.customTTSUrlTemplate = "https://tts.example.com/speak?speed={{speakSpeed}}"
+        settings.customTTSBodyTemplate = "{\"text\":\"{{speakText}}\"}"
+
+        let req = try TTSService.shared.buildCustomTTSRequest(for: "你好阅读")
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertTrue(req.url?.absoluteString.contains("speed=") == true)
+        let bodyStr = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertTrue(bodyStr.contains("你好阅读"))
+    }
 }

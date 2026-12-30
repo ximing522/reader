@@ -26,7 +26,7 @@ struct ReaderSettingsSheet: View {
                             }
                         }
                 }
-                .presentationDetents([.large])
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(28)
             }
@@ -34,10 +34,7 @@ struct ReaderSettingsSheet: View {
     }
 
     private var settingsForm: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            Form {
+        Form {
                 // 1. 实时效果预览（所见即所得，同步页眉/页脚/四边边距/字号/行高倍数/缩进/主题）
                 Section {
                     livePreviewCard
@@ -168,6 +165,14 @@ struct ReaderSettingsSheet: View {
                             set: { settings.customTextHex = $0.toHex(); onLayoutChanged() }
                         ))
                     }
+
+                    fineStepperSliderRow(
+                        title: "护眼色温",
+                        value: $settings.eyeCareWarmth,
+                        range: 0.0...0.45,
+                        step: 0.05,
+                        format: { $0 <= 0.01 ? "关闭" : "\(Int($0 / 0.45 * 100))%" }
+                    )
                 }
 
                 // 4. 字体、字重与精细字号（0.5pt 步进）
@@ -369,19 +374,52 @@ struct ReaderSettingsSheet: View {
                     }
                     .onChange(of: settings.tapZoneMode) { _, _ in onLayoutChanged() }
 
+                    HStack {
+                        Text("切章预加载")
+                        Spacer()
+                        Picker("切章预加载", selection: $settings.preloadChapterCount) {
+                            Text("1 章").tag(1)
+                            Text("3 章").tag(3)
+                            Text("5 章").tag(5)
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 190)
+                    }
+
+                    Toggle("翻页震动反馈", isOn: $settings.pageTurnHapticEnabled)
+
                     Toggle("跟随系统亮度", isOn: $settings.followSystemBrightness)
                         .onChange(of: settings.followSystemBrightness) { _, follow in
-                            if !follow { UIScreen.main.brightness = CGFloat(settings.customBrightness) }
+                            if !follow {
+                                let isDark = settings.resolvedTheme(for: systemColorScheme).isDark
+                                UIScreen.main.brightness = CGFloat(isDark ? settings.nightCustomBrightness : settings.customBrightness)
+                            }
                         }
 
                     if !settings.followSystemBrightness {
-                        HStack(spacing: 12) {
-                            Image(systemName: "sun.min").foregroundStyle(.secondary)
-                            Slider(value: $settings.customBrightness, in: 0.05...1.0)
-                                .onChange(of: settings.customBrightness) { _, val in
-                                    UIScreen.main.brightness = CGFloat(val)
-                                }
-                            Image(systemName: "sun.max").foregroundStyle(.secondary)
+                        VStack(spacing: 8) {
+                            HStack(spacing: 10) {
+                                Text("日间亮度").font(.caption).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                                Image(systemName: "sun.min").foregroundStyle(.secondary)
+                                Slider(value: $settings.customBrightness, in: 0.05...1.0)
+                                    .onChange(of: settings.customBrightness) { _, val in
+                                        if !settings.resolvedTheme(for: systemColorScheme).isDark {
+                                            UIScreen.main.brightness = CGFloat(val)
+                                        }
+                                    }
+                                Image(systemName: "sun.max").foregroundStyle(.secondary)
+                            }
+                            HStack(spacing: 10) {
+                                Text("夜间亮度").font(.caption).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+                                Image(systemName: "moon").foregroundStyle(.secondary)
+                                Slider(value: $settings.nightCustomBrightness, in: 0.05...1.0)
+                                    .onChange(of: settings.nightCustomBrightness) { _, val in
+                                        if settings.resolvedTheme(for: systemColorScheme).isDark {
+                                            UIScreen.main.brightness = CGFloat(val)
+                                        }
+                                    }
+                                Image(systemName: "moon.fill").foregroundStyle(.secondary)
+                            }
                         }
                     }
 
@@ -410,9 +448,9 @@ struct ReaderSettingsSheet: View {
                 }
             }
             .scrollContentBackground(.hidden)
-        }
-        .navigationTitle("阅读排版与个性化")
-        .navigationBarTitleDisplayMode(.inline)
+            .background(NeutralPageBackground())
+            .navigationTitle("阅读排版与个性化")
+            .navigationBarTitleDisplayMode(.inline)
     }
 
     private var livePreviewCard: some View {

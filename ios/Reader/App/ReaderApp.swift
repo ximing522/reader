@@ -3,6 +3,7 @@ import SwiftData
 
 @main
 struct ReaderApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     let modelContainer: ModelContainer
     private let startupStorageWarning: String?
 
@@ -107,6 +108,11 @@ struct ReaderApp: App {
                 }
         }
         .modelContainer(modelContainer)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                BackupManager.triggerAutoBackupIfNeeded(modelContext: modelContainer.mainContext)
+            }
+        }
     }
 
     @MainActor

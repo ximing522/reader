@@ -21,7 +21,6 @@ struct BookshelfView: View {
 
     @State private var showFileImporter: Bool = false
     @State private var showGroupManager: Bool = false
-    @State private var showTypographySettings: Bool = false
     @State private var showAddByURL: Bool = false
     @State private var addURLText: String = ""
 
@@ -115,8 +114,9 @@ struct BookshelfView: View {
                                 }
                             }
                         }
-                        .padding(.bottom, isBatchManaging ? 90 : 28)
+                        .padding(.bottom, isBatchManaging ? 100 : 48)
                     }
+                    .contentMargins(.bottom, 24, for: .scrollContent)
                     .refreshable {
                         await refreshBookshelfUpdates()
                     }
@@ -161,14 +161,6 @@ struct BookshelfView: View {
                 } else {
                     HStack(spacing: 12) {
                         Button {
-                            showTypographySettings = true
-                        } label: {
-                            Text("Aa")
-                                .font(.system(size: 16, weight: .semibold, design: .serif))
-                        }
-                        .accessibilityLabel("阅读排版与个性化设置")
-
-                        Button {
                             Task { await refreshBookshelfUpdates() }
                         } label: {
                             Image(systemName: "arrow.clockwise")
@@ -182,9 +174,6 @@ struct BookshelfView: View {
                             }
                             Button { showAddByURL = true } label: {
                                 Label("通过网址添加书籍", systemImage: "link.badge.plus")
-                            }
-                            Button { showTypographySettings = true } label: {
-                                Label("阅读排版与主题个性化", systemImage: "textformat.size")
                             }
                             Divider()
                             Button {
@@ -276,9 +265,7 @@ struct BookshelfView: View {
                     }
                 })
             }
-        }
-        .sheet(isPresented: $showTypographySettings) {
-            ReaderSettingsSheet()
+            .appleBooksSheetStyle()
         }
         .sheet(item: $changeSourceBook) { book in
             ChangeSourceSheet(book: book)

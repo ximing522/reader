@@ -3,7 +3,8 @@ import SwiftData
 import AVFoundation
 import UniformTypeIdentifiers
 
-/// 「我的」与个性化设置中心（顶部醒目提供「阅读排版与个性化」入口，零主线程全量书源查询）
+/// 「我的」与数据/听书/存储中心
+/// 严格按实测要求：排版与个性化入口仅在阅读页内呼出菜单调节（此处不放置），并移除 ZStack 嵌套保障 iPhone 17 等机型底部 Liquid Glass 标签栏永不遮挡底部文字。
 struct SettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query private var books: [Book]
@@ -13,15 +14,17 @@ struct SettingsView: View {
     @State private var settings = AppSettings.shared
     @State private var enabledSourceCount: Int = 0
     @State private var totalSourceCount: Int = 0
+    @State private var chapterCacheBytes: Int64 = 0
+    @State private var coverCacheBytes: Int64 = 0
+
     @State private var alertMessage: String? = nil
     @State private var exportBackupURL: URL? = nil
     @State private var showRestoreFilePicker: Bool = false
+    @State private var pendingRestoreData: Data? = nil
+    @State private var pendingRestorePreview: BackupPreviewSummary? = nil
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            List {
+        List {
             // 数据概览
             Section {
                 HStack(spacing: 0) {
@@ -32,38 +35,6 @@ struct SettingsView: View {
                     statColumn(value: "\(bookmarks.count)", label: "阅读书签")
                 }
                 .padding(.vertical, 6)
-            }
-
-            // 醒目置顶入口：阅读排版与个性化（直接对齐 Apple Books 主题 + 安卓开源阅读 ReadBookConfig）
-            Section("个性化与排版") {
-                NavigationLink {
-                    ReaderSettingsSheet(isStandalone: true)
-                } label: {
-                    HStack(spacing: 14) {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(settings.activeTheme.backgroundColor)
-                            .frame(width: 42, height: 42)
-                            .overlay {
-                                Text("Aa")
-                                    .font(.system(size: 16, weight: .bold, design: .serif))
-                                    .foregroundStyle(settings.activeTheme.textColor)
-                            }
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.8)
-                            }
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("阅读排版与个性化")
-                                .font(.headline)
-                            Text("\(settings.activeTheme.name) · \(settings.fontFamily.rawValue) \(Int(settings.fontSize))pt · \(settings.pageTurnMode.displayName)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
             }
 
             // 阅读与数据管理
@@ -78,12 +49,27 @@ struct SettingsView: View {
                 NavigationLink {
                     AllBookmarksView()
                 } label: {
-                    Label("全部书签与笔记", systemImage: "bookmark")
+                    Label("全部书签与笔记（支持导出）", systemImage: "bookmark")
                         .badge(bookmarks.count)
                 }
             }
 
-            // 备份与同步（WebDAV + 本地 ZIP）
+            // 听书与自定义 TTS
+            Section("听书与语音") {
+                NavigationLink {
+                    CustomTTSSettingsView()
+                } label: {
+                    HStack {
+                        Label("听书与自定义 TTS", systemImage: "waveform.and.mic")
+                        Spacer()
+                        Text("\(TTSService.shared.activeEngineLabel) · \(String(format: "%.1fx", settings.ttsRate * 2))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            // 备份与同步（WebDAV 自动备份 + 恢复前预览 + 兼容安卓阅读 3.0 备份包）
             Section("备份与同步（兼容安卓开源阅读 3.0 备份包）") {
                 NavigationLink {
                     WebDAVSettingsView()
@@ -91,7 +77,7 @@ struct SettingsView: View {
                     HStack {
                         Label("WebDAV 云端同步", systemImage: "icloud.and.arrow.up")
                         Spacer()
-                        Text(settings.webdavUsername.isEmpty ? "未配置" : "已配置")
+                        Text(settings.webdavUsername.isEmpty ? "未配置" : (settings.webdavAutoBackup ? "自动备份中" : "已配置"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -102,35 +88,37 @@ struct SettingsView: View {
                 }
 
                 Button { showRestoreFilePicker = true } label: {
-                    Label("从本地备份恢复 (.zip)", systemImage: "arrow.down.doc")
+                    Label("从本地备份恢复 (.zip，恢复前预览)", systemImage: "arrow.down.doc")
                 }
             }
 
-            // 听书 TTS 设置
-            Section("听书朗读 (TTS)") {
+            // 缓存与存储管理
+            Section("存储与离线缓存管理") {
+                Toggle("仅 Wi-Fi 环境下离线缓存章节", isOn: $settings.cacheOnlyOnWiFi)
+
                 HStack {
-                    Text("朗读语速")
-                    Slider(value: $settings.ttsRate, in: 0.35...0.70, step: 0.02)
-                    Text(String(format: "%.2fx", settings.ttsRate * 2))
+                    Label("在线章节离线缓存", systemImage: "doc.text")
+                    Spacer()
+                    Text(formatBytes(chapterCacheBytes))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
-                Picker("中文人声", selection: $settings.ttsVoiceIdentifier) {
-                    Text("系统默认中文").tag("")
-                    ForEach(TTSService.shared.availableChineseVoices, id: \.identifier) { voice in
-                        Text("\(voice.name) (\(voice.language))").tag(voice.identifier)
-                    }
+                HStack {
+                    Label("封面图片磁盘缓存", systemImage: "photo")
+                    Spacer()
+                    Text(formatBytes(coverCacheBytes))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-            }
 
-            // 缓存与存储
-            Section("存储管理") {
                 Button(role: .destructive) { clearAllChapterCache() } label: {
                     Label("清理在线章节缓存", systemImage: "trash")
                 }
+
                 Button(role: .destructive) {
                     ImageCacheService.shared.clearDiskCache()
+                    coverCacheBytes = 0
                     alertMessage = "已清理封面图片内存与磁盘缓存"
                 } label: {
                     Label("清理封面图片缓存", systemImage: "photo.on.rectangle")
@@ -151,16 +139,12 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            }
-            .appleBooksListSurface()
         }
+        .appleBooksListSurface()
         .navigationTitle("我的")
         .navigationBarTitleDisplayMode(.large)
         .task {
-            let actor = BookSourceStoreActor.shared(for: modelContext.container)
-            let res = await actor.fetchPage(group: "全部", query: "", offset: 0, limit: 1)
-            enabledSourceCount = res.stats.enabledCount
-            totalSourceCount = res.stats.totalCount
+            await refreshStatsAndCacheSizes()
         }
         .sheet(isPresented: Binding(
             get: { exportBackupURL != nil },
@@ -176,11 +160,43 @@ struct SettingsView: View {
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 do {
                     let data = try Data(contentsOf: url)
-                    alertMessage = try BackupManager.restoreFromBackupZIP(data: data, modelContext: modelContext)
+                    let preview = try BackupManager.previewBackupZIP(data: data)
+                    pendingRestoreData = data
+                    pendingRestorePreview = preview
                 } catch {
-                    alertMessage = "恢复失败：\(error.localizedDescription)"
+                    AppLogger.backup.error("预览本地备份包失败: \(error.localizedDescription, privacy: .public)")
+                    alertMessage = "备份包解析失败：\(error.localizedDescription)"
                 }
             }
+        }
+        .alert("确认恢复备份？", isPresented: Binding(
+            get: { pendingRestorePreview != nil },
+            set: {
+                if !$0 {
+                    pendingRestorePreview = nil
+                    pendingRestoreData = nil
+                }
+            }
+        )) {
+            Button("取消", role: .cancel) {
+                pendingRestorePreview = nil
+                pendingRestoreData = nil
+            }
+            Button("确认恢复") {
+                if let data = pendingRestoreData {
+                    do {
+                        alertMessage = try BackupManager.restoreFromBackupZIP(data: data, modelContext: modelContext)
+                        Task { await refreshStatsAndCacheSizes() }
+                    } catch {
+                        AppLogger.backup.error("执行本地备份恢复失败: \(error.localizedDescription, privacy: .public)")
+                        alertMessage = "恢复失败：\(error.localizedDescription)"
+                    }
+                }
+                pendingRestorePreview = nil
+                pendingRestoreData = nil
+            }
+        } message: {
+            Text(pendingRestorePreview?.descriptionText ?? "")
         }
         .alert("提示", isPresented: Binding(
             get: { alertMessage != nil },
@@ -190,6 +206,26 @@ struct SettingsView: View {
         } message: {
             Text(alertMessage ?? "")
         }
+    }
+
+    private func refreshStatsAndCacheSizes() async {
+        let container = modelContext.container
+        let actor = BookSourceStoreActor.shared(for: container)
+        let res = await actor.fetchPage(group: "全部", query: "", offset: 0, limit: 1)
+        let chapterActor = ChapterStoreActor(modelContainer: container)
+        let chapBytes = await chapterActor.cachedContentSizeBytes()
+        let imgBytes = await ImageCacheService.shared.diskCacheSizeBytes()
+        await MainActor.run {
+            enabledSourceCount = res.stats.enabledCount
+            totalSourceCount = res.stats.totalCount
+            chapterCacheBytes = chapBytes
+            coverCacheBytes = imgBytes
+        }
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func statColumn(value: String, label: String) -> some View {
@@ -208,6 +244,7 @@ struct SettingsView: View {
         do {
             exportBackupURL = try BackupManager.createBackupFileURL(modelContext: modelContext)
         } catch {
+            AppLogger.backup.error("导出本地备份失败: \(error.localizedDescription, privacy: .public)")
             alertMessage = "生成备份失败：\(error.localizedDescription)"
         }
     }
@@ -217,6 +254,7 @@ struct SettingsView: View {
         Task {
             let actor = ChapterStoreActor(modelContainer: container)
             let cleared = await actor.clearCache(bookUrl: nil)
+            chapterCacheBytes = 0
             alertMessage = "已后台清理 \(cleared) 章离线缓存内容"
         }
     }
@@ -225,10 +263,7 @@ struct SettingsView: View {
 /// 开源协议、上游版权与免责声明页（以安卓开源阅读 Legado 原项目为核心参考，完整保留 GPL-3.0 协议）
 struct OpenSourceLicenseView: View {
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            List {
+        List {
             Section("项目开源协议") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("GNU General Public License v3.0 (GPL-3.0)")
@@ -271,27 +306,26 @@ struct OpenSourceLicenseView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            }
-            .appleBooksListSurface()
         }
+        .appleBooksListSurface()
         .navigationTitle("开源协议与致谢")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-/// WebDAV 同步与备份管理页面
+/// WebDAV 同步与备份管理页面（支持自动备份开关 + 云端恢复前预览确认）
 struct WebDAVSettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @State private var settings = AppSettings.shared
     @State private var backups: [WebDAVService.RemoteBackupItem] = []
     @State private var isBusy: Bool = false
     @State private var statusMessage: String? = nil
+    @State private var pendingCloudData: Data? = nil
+    @State private var pendingCloudPreview: BackupPreviewSummary? = nil
+    @State private var pendingCloudName: String = ""
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            Form {
+        Form {
             Section("WebDAV 服务器配置（兼容坚果云 / Alist / 安卓开源阅读）") {
                 TextField("服务器地址", text: $settings.webdavURL)
                     .textInputAutocapitalization(.never)
@@ -302,6 +336,7 @@ struct WebDAVSettingsView: View {
                 SecureField("应用密码", text: $settings.webdavPassword)
                 TextField("子目录名称（默认 legado）", text: $settings.webdavSubDir)
                     .textInputAutocapitalization(.never)
+                Toggle("退到后台自动增量备份（每 6 小时）", isOn: $settings.webdavAutoBackup)
             }
 
             Section("操作") {
@@ -317,25 +352,51 @@ struct WebDAVSettingsView: View {
             }
 
             if !backups.isEmpty {
-                Section("云端备份（点击恢复）") {
+                Section("云端备份（点击预览并恢复）") {
                     ForEach(backups) { item in
-                        Button { Task { await restoreBackup(item) } } label: {
+                        Button { Task { await previewCloudBackup(item) } } label: {
                             HStack {
                                 Image(systemName: "doc.zipper").foregroundStyle(Color.accentColor)
                                 Text(item.name).font(.subheadline).foregroundStyle(.primary)
                                 Spacer()
-                                Text("恢复").font(.caption).foregroundStyle(Color.accentColor)
+                                Text("预览恢复").font(.caption).foregroundStyle(Color.accentColor)
                             }
                         }
                         .disabled(isBusy)
                     }
                 }
             }
-            }
-            .scrollContentBackground(.hidden)
         }
+        .appleBooksListSurface()
         .navigationTitle("WebDAV 同步")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("确认恢复云端备份「\(pendingCloudName)」？", isPresented: Binding(
+            get: { pendingCloudPreview != nil },
+            set: {
+                if !$0 {
+                    pendingCloudPreview = nil
+                    pendingCloudData = nil
+                }
+            }
+        )) {
+            Button("取消", role: .cancel) {
+                pendingCloudPreview = nil
+                pendingCloudData = nil
+            }
+            Button("确认恢复") {
+                if let data = pendingCloudData {
+                    do {
+                        statusMessage = try BackupManager.restoreFromBackupZIP(data: data, modelContext: modelContext)
+                    } catch {
+                        statusMessage = "恢复失败：\(error.localizedDescription)"
+                    }
+                }
+                pendingCloudPreview = nil
+                pendingCloudData = nil
+            }
+        } message: {
+            Text(pendingCloudPreview?.descriptionText ?? "")
+        }
     }
 
     private func testConnection() async {
@@ -367,6 +428,7 @@ struct WebDAVSettingsView: View {
                 password: settings.webdavPassword,
                 subDir: settings.webdavSubDir
             )
+            settings.lastAutoBackupTimestamp = Date().timeIntervalSince1970
             statusMessage = "备份成功：\(fileName)（\(zipData.count / 1024) KB）"
             await loadBackups()
         } catch {
@@ -387,7 +449,7 @@ struct WebDAVSettingsView: View {
         }
     }
 
-    private func restoreBackup(_ item: WebDAVService.RemoteBackupItem) async {
+    private func previewCloudBackup(_ item: WebDAVService.RemoteBackupItem) async {
         isBusy = true
         defer { isBusy = false }
         do {
@@ -396,25 +458,30 @@ struct WebDAVSettingsView: View {
                 username: settings.webdavUsername,
                 password: settings.webdavPassword
             )
-            statusMessage = try BackupManager.restoreFromBackupZIP(data: data, modelContext: modelContext)
+            let preview = try BackupManager.previewBackupZIP(data: data)
+            pendingCloudName = item.name
+            pendingCloudData = data
+            pendingCloudPreview = preview
         } catch {
-            statusMessage = "恢复失败：\(error.localizedDescription)"
+            statusMessage = "下载/预览失败：\(error.localizedDescription)"
         }
     }
 }
 
-/// 全部书签汇总页
+/// 全部书签与划线笔记汇总页（支持导出 Markdown 笔记文件）
 struct AllBookmarksView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \BookmarkRecord.createdAt, order: .reverse) private var bookmarks: [BookmarkRecord]
+    @State private var exportURL: URL? = nil
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            List {
+        List {
             if bookmarks.isEmpty {
-                ContentUnavailableView("暂无书签", systemImage: "bookmark", description: Text("在阅读界面点击右上角书签按钮即可记录进度与批注。"))
+                ContentUnavailableView(
+                    "暂无书签与笔记",
+                    systemImage: "bookmark",
+                    description: Text("在阅读界面点击书签按钮，或长按选中正文点击「划线存笔记」即可记录。")
+                )
             } else {
                 ForEach(bookmarks) { bm in
                     VStack(alignment: .leading, spacing: 5) {
@@ -432,7 +499,7 @@ struct AllBookmarksView: View {
                             Text("“\(bm.quoteText)”")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(2)
+                                .lineLimit(3)
                         }
                         if !bm.note.isEmpty {
                             Text("笔记：\(bm.note)")
@@ -444,13 +511,64 @@ struct AllBookmarksView: View {
                 }
                 .onDelete { offsets in
                     for idx in offsets { modelContext.delete(bookmarks[idx]) }
-                    try? modelContext.save()
+                    do {
+                        try modelContext.save()
+                    } catch {
+                        AppLogger.storage.error("删除书签失败: \(error.localizedDescription, privacy: .public)")
+                    }
                 }
             }
-            }
-            .appleBooksListSurface()
         }
-        .navigationTitle("全部书签")
+        .appleBooksListSurface()
+        .navigationTitle("全部书签与笔记")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !bookmarks.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        exportMarkdown()
+                    } label: {
+                        Label("导出笔记", systemImage: "square.and.arrow.up")
+                    }
+                    .accessibilityLabel("导出全部书签笔记为 Markdown")
+                }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { exportURL != nil },
+            set: { if !$0 { exportURL = nil } }
+        )) {
+            if let url = exportURL {
+                ShareSheetView(activityItems: [url])
+            }
+        }
+    }
+
+    private func exportMarkdown() {
+        var lines: [String] = ["# 阅读书签与划线笔记导出", ""]
+        let grouped = Dictionary(grouping: bookmarks, by: \.bookName)
+        for bookName in grouped.keys.sorted() {
+            lines.append("## 《\(bookName)》")
+            lines.append("")
+            for bm in grouped[bookName] ?? [] {
+                lines.append("### \(bm.chapterTitle)")
+                if !bm.quoteText.isEmpty {
+                    lines.append("> \(bm.quoteText)")
+                }
+                if !bm.note.isEmpty {
+                    lines.append("- **笔记**：\(bm.note)")
+                }
+                lines.append("- **时间**：\(bm.createdAt.formatted(date: .numeric, time: .shortened))")
+                lines.append("")
+            }
+        }
+        let md = lines.joined(separator: "\n")
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Reader_Bookmarks_Notes.md")
+        do {
+            try md.write(to: tmp, atomically: true, encoding: .utf8)
+            exportURL = tmp
+        } catch {
+            AppLogger.backup.error("导出书签 Markdown 失败: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }

@@ -23,6 +23,7 @@ final class ReaderPaginatorTests: XCTestCase {
             titleBottomSpacing: 18.0,
             showHeader: true,
             showFooter: true,
+            headerFooterFontSize: 11.0,
             textHex: "#1D1D1F"
         )
     }

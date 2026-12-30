@@ -37,11 +37,8 @@ struct BookSourceListView: View {
     private let pageSize = 80
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            VStack(spacing: 0) {
-                groupBar
+        VStack(spacing: 0) {
+            groupBar
 
                 if isImporting {
                     importProgressBanner
@@ -74,10 +71,10 @@ struct BookSourceListView: View {
                             .padding(.vertical, 6)
                         }
                     }
-                    .appleBooksListSurface()
-                }
+                .appleBooksListSurface()
             }
         }
+        .background(NeutralPageBackground())
         .navigationTitle("书源 (\(stats.enabledCount)/\(stats.totalCount))")
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $searchText, prompt: "搜索书源名称、分组或网址")

@@ -3,7 +3,7 @@ import SwiftData
 import UniformTypeIdentifiers
 import UIKit
 
-/// 书源管理主页（对齐安卓开源阅读：分组过滤、URL/剪贴板/文件导入、批量校验失效源、启停与调试编辑）
+/// 书源管理主页（HIG 中性列表 + 功能层分组胶囊 + URL/剪贴板/文件导入 + 导出 JSON 文件 + 批量校验与分组管理）
 struct BookSourceListView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \BookSourceRecord.customOrder) private var records: [BookSourceRecord]
@@ -15,12 +15,14 @@ struct BookSourceListView: View {
     @State private var showFileImporter: Bool = false
     @State private var showNewSourceEditor: Bool = false
     @State private var editingRecord: BookSourceRecord? = nil
+    @State private var showBatchRenameGroup: Bool = false
+    @State private var batchGroupNameText: String = ""
+    @State private var exportFileURL: URL? = nil
 
     @State private var isCheckingSources: Bool = false
     @State private var checkProgressText: String = ""
     @State private var isImporting: Bool = false
     @State private var alertMessage: String? = nil
-    @State private var exportedJSON: String? = nil
 
     private var allGroups: [String] {
         var set = Set<String>()
@@ -57,7 +59,7 @@ struct BookSourceListView: View {
 
     var body: some View {
         ZStack {
-            LiquidAmbientBackground()
+            NeutralPageBackground()
 
             VStack(spacing: 0) {
                 groupBar
@@ -83,20 +85,20 @@ struct BookSourceListView: View {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 6) {
                                         Text(rec.bookSourceName)
-                                            .font(.subheadline.weight(.semibold))
+                                            .font(.headline)
                                             .lineLimit(1)
                                         if !rec.bookSourceGroup.isEmpty {
                                             Text(rec.bookSourceGroup)
-                                                .font(.caption2)
-                                                .padding(.horizontal, 6)
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 7)
                                                 .padding(.vertical, 2)
-                                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(Color.accentColor)
+                                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                                .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         }
                                     }
                                     Text(rec.bookSourceUrl)
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
@@ -105,13 +107,12 @@ struct BookSourceListView: View {
 
                                 Spacer()
 
-                                Toggle("", isOn: Binding(
+                                Toggle("启用 \(rec.bookSourceName)", isOn: Binding(
                                     get: { rec.enabled },
                                     set: { rec.enabled = $0; try? modelContext.save() }
                                 ))
                                 .labelsHidden()
                             }
-                            .listRowBackground(Color.clear)
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     modelContext.delete(rec)
@@ -124,12 +125,11 @@ struct BookSourceListView: View {
                                 } label: {
                                     Label("编辑/调试", systemImage: "wrench.and.screwdriver")
                                 }
-                                .tint(.blue)
+                                .tint(.accentColor)
                             }
                         }
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
+                    .listStyle(.insetGrouped)
                 }
             }
         }
@@ -169,17 +169,29 @@ struct BookSourceListView: View {
                     Button {
                         batchToggleEnabled(true)
                     } label: {
-                        Label("全部启用", systemImage: "checkmark.circle")
+                        Label("启用当前列表全部书源", systemImage: "checkmark.circle")
                     }
                     Button {
                         batchToggleEnabled(false)
                     } label: {
-                        Label("全部禁用", systemImage: "xmark.circle")
+                        Label("禁用当前列表全部书源", systemImage: "xmark.circle")
                     }
+                    Button {
+                        batchGroupNameText = selectedGroup == "全部" ? "" : selectedGroup
+                        showBatchRenameGroup = true
+                    } label: {
+                        Label("批量设置当前列表分组", systemImage: "tag")
+                    }
+                    Divider()
                     Button {
                         exportAllSourcesToClipboard()
                     } label: {
-                        Label("复制当前书源 JSON", systemImage: "square.and.arrow.up")
+                        Label("复制当前书源 JSON", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        prepareExportFile()
+                    } label: {
+                        Label("导出 bookSource.json 文件", systemImage: "square.and.arrow.up")
                     }
                     Divider()
                     Button(role: .destructive) {
@@ -189,8 +201,8 @@ struct BookSourceListView: View {
                     }
                 } label: {
                     Image(systemName: "plus.circle.fill")
-                        .font(.title3)
                 }
+                .accessibilityLabel("书源操作菜单")
             }
         }
         .alert("网络导入书源", isPresented: $showURLImport) {
@@ -204,7 +216,16 @@ struct BookSourceListView: View {
                 Task { await importFromURL(url) }
             }
         } message: {
-            Text("支持单个书源或书源合集 JSON 链接（兼容所有安卓阅读 3.0 书源）")
+            Text("支持单个书源或书源合集 JSON 链接（完全兼容安卓阅读 3.0 书源）")
+        }
+        .alert("批量设置书源分组", isPresented: $showBatchRenameGroup) {
+            TextField("输入新分组名称（留空清除分组）", text: $batchGroupNameText)
+            Button("取消", role: .cancel) {}
+            Button("应用到当前 \(filteredRecords.count) 个书源") {
+                let g = batchGroupNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                for rec in filteredRecords { rec.bookSourceGroup = g }
+                try? modelContext.save()
+            }
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -237,6 +258,14 @@ struct BookSourceListView: View {
                 BookSourceEditorView(existingRecord: nil)
             }
         }
+        .sheet(isPresented: Binding(
+            get: { exportFileURL != nil },
+            set: { if !$0 { exportFileURL = nil } }
+        )) {
+            if let fileURL = exportFileURL {
+                ShareSheetView(activityItems: [fileURL])
+            }
+        }
         .alert("书源管理", isPresented: Binding(
             get: { alertMessage != nil },
             set: { if !$0 { alertMessage = nil } }
@@ -262,7 +291,7 @@ struct BookSourceListView: View {
                             .foregroundStyle(isSel ? .white : .primary)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .liquidGlassCapsule(isSelected: isSel)
+                            .liquidGlassCapsule(isSelected: isSel, variant: .regular)
                     }
                     .buttonStyle(.plain)
                 }
@@ -276,14 +305,14 @@ struct BookSourceListView: View {
         VStack(spacing: 16) {
             Spacer()
             Image(systemName: "globe.asia.australia.fill")
-                .font(.system(size: 50))
-                .foregroundStyle(Color.accentColor.gradient)
+                .font(.system(size: 46))
+                .foregroundStyle(Color.accentColor)
                 .padding(20)
-                .liquidGlassCard(cornerRadius: 26, padding: 0)
+                .contentSurfaceCard(cornerRadius: 24, padding: 0)
 
             Text("尚未导入书源")
-                .font(.title3.weight(.semibold))
-            Text("完全兼容安卓开源阅读 (Legado 3.0) 书源格式，点击右上角支持网络链接、剪贴板或本地 JSON 一键导入。")
+                .font(.title2.weight(.bold))
+            Text("完全兼容安卓开源阅读 (Legado 3.0) 书源格式，支持网络订阅链接、剪贴板或本地 JSON 一键导入。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -298,7 +327,7 @@ struct BookSourceListView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
-                        .liquidGlassCapsule(isSelected: true)
+                        .liquidGlassCapsule(isSelected: true, variant: .regular)
                 }
                 .buttonStyle(.plain)
 
@@ -309,7 +338,7 @@ struct BookSourceListView: View {
                         .font(.subheadline.weight(.medium))
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
-                        .liquidGlassCapsule()
+                        .liquidGlassCapsule(variant: .regular)
                 }
                 .buttonStyle(.plain)
             }
@@ -365,9 +394,7 @@ struct BookSourceListView: View {
     }
 
     private func batchToggleEnabled(_ enabled: Bool) {
-        for rec in filteredRecords {
-            rec.enabled = enabled
-        }
+        for rec in filteredRecords { rec.enabled = enabled }
         try? modelContext.save()
     }
 
@@ -386,6 +413,16 @@ struct BookSourceListView: View {
             UIPasteboard.general.string = str
             alertMessage = "已复制 \(sources.count) 个书源 JSON 到剪贴板"
         }
+    }
+
+    private func prepareExportFile() {
+        let sources = filteredRecords.compactMap { $0.toLegadoSource() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        guard let data = try? encoder.encode(sources) else { return }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("bookSource.json")
+        try? data.write(to: tmp)
+        exportFileURL = tmp
     }
 
     private func checkSourcesHealth() async {
@@ -426,4 +463,15 @@ struct BookSourceListView: View {
         try? modelContext.save()
         alertMessage = "校验完成：有效 \(validCount) 个，已自动禁用失效源 \(invalidCount) 个"
     }
+}
+
+/// 系统原生分享表单桥接（用于导出 bookSource.json 与本地备份 ZIP）
+struct ShareSheetView: UIViewControllerRepresentable {
+    let activityItems: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

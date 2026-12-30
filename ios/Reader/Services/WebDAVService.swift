@@ -27,7 +27,6 @@ actor WebDAVService {
         return base
     }
 
-    /// 测试连接并确保子目录存在
     func testConnection(serverUrl: String, username: String, password: String, subDir: String) async throws -> String {
         let dirUrlStr = normalizedBaseURL(serverUrl, subDir: subDir)
         guard let url = URL(string: dirUrlStr) else {
@@ -42,7 +41,6 @@ actor WebDAVService {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
 
         if code == 404 {
-            // 自动创建目录
             var mkReq = URLRequest(url: url)
             mkReq.httpMethod = "MKCOL"
             mkReq.setValue(authHeader(username: username, password: password), forHTTPHeaderField: "Authorization")
@@ -59,7 +57,6 @@ actor WebDAVService {
         throw NSError(domain: "WebDAV", code: code, userInfo: [NSLocalizedDescriptionKey: "鉴权或连接失败（HTTP \(code)）"])
     }
 
-    /// 列出远端备份 ZIP 文件
     func listBackups(serverUrl: String, username: String, password: String, subDir: String) async throws -> [RemoteBackupItem] {
         let dirUrlStr = normalizedBaseURL(serverUrl, subDir: subDir)
         guard let url = URL(string: dirUrlStr) else { return [] }
@@ -93,7 +90,6 @@ actor WebDAVService {
         return items.sorted { $0.name > $1.name }
     }
 
-    /// 上传备份 ZIP
     func uploadBackup(zipData: Data, fileName: String, serverUrl: String, username: String, password: String, subDir: String) async throws {
         _ = try? await testConnection(serverUrl: serverUrl, username: username, password: password, subDir: subDir)
         let targetUrlStr = normalizedBaseURL(serverUrl, subDir: subDir) + fileName
@@ -113,7 +109,6 @@ actor WebDAVService {
         }
     }
 
-    /// 下载备份 ZIP
     func downloadBackup(from fileUrlStr: String, username: String, password: String) async throws -> Data {
         guard let url = URL(string: fileUrlStr) else {
             throw NSError(domain: "WebDAV", code: 400, userInfo: [NSLocalizedDescriptionKey: "下载链接无效"])
@@ -131,9 +126,24 @@ actor WebDAVService {
     }
 }
 
-/// 兼容安卓 Legado 备份包（bookshelf.json / bookSource.json / replaceRule.json / bookmark.json）的打包与恢复工具
+struct LegadoBookGroupDTO: Codable {
+    var groupId: Int
+    var groupName: String
+    var order: Int?
+    var show: Bool?
+}
+
+/// 兼容安卓 Legado 备份包（bookshelf.json / bookSource.json / replaceRule.json / bookmark.json / bookGroup.json）的本地与云端打包恢复工具
 @MainActor
 enum BackupManager {
+    static func createBackupFileURL(modelContext: ModelContext) throws -> URL {
+        let (data, fileName) = try createBackupZIP(modelContext: modelContext)
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: outURL)
+        try data.write(to: outURL)
+        return outURL
+    }
+
     static func createBackupZIP(modelContext: ModelContext) throws -> (data: Data, fileName: String) {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("legado_backup_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -162,6 +172,11 @@ enum BackupManager {
         let bmDTOs = bookmarks.map { LegadoBookmarkDTO(from: $0) }
         try encoder.encode(bmDTOs).write(to: tempDir.appendingPathComponent("bookmark.json"))
 
+        // 5. 书籍分组
+        let groups = (try? modelContext.fetch(FetchDescriptor<BookGroupRecord>())) ?? []
+        let groupDTOs = groups.map { LegadoBookGroupDTO(groupId: $0.groupId, groupName: $0.name, order: $0.sortOrder, show: $0.isVisible) }
+        try encoder.encode(groupDTOs).write(to: tempDir.appendingPathComponent("bookGroup.json"))
+
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd_HHmmss"
         let fileName = "backup_\(df.string(from: Date())).zip"
@@ -189,6 +204,7 @@ enum BackupManager {
         var importedBooks = 0
         var importedSources = 0
         var importedRules = 0
+        var importedGroups = 0
 
         // 恢复书源
         let sourceFile = extractDir.appendingPathComponent("bookSource.json")
@@ -203,6 +219,23 @@ enum BackupManager {
                     modelContext.insert(BookSourceRecord(from: s))
                 }
                 importedSources += 1
+            }
+        }
+
+        // 恢复分组
+        let groupFile = extractDir.appendingPathComponent("bookGroup.json")
+        if let gData = try? Data(contentsOf: groupFile),
+           let dtos = try? JSONDecoder().decode([LegadoBookGroupDTO].self, from: gData) {
+            let existing = (try? modelContext.fetch(FetchDescriptor<BookGroupRecord>())) ?? []
+            let existingIds = Set(existing.map(\.groupId))
+            for dto in dtos where dto.groupId > 0 && !existingIds.contains(dto.groupId) {
+                modelContext.insert(BookGroupRecord(
+                    groupId: dto.groupId,
+                    name: dto.groupName,
+                    sortOrder: dto.order ?? dto.groupId,
+                    isVisible: dto.show ?? true
+                ))
+                importedGroups += 1
             }
         }
 
@@ -255,6 +288,6 @@ enum BackupManager {
         }
 
         try modelContext.save()
-        return "恢复完成：书架 \(importedBooks) 本、书源 \(importedSources) 个、替换规则 \(importedRules) 条"
+        return "恢复完成：书架 \(importedBooks) 本、书源 \(importedSources) 个、分组 \(importedGroups) 个、替换规则 \(importedRules) 条"
     }
 }

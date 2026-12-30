@@ -13,7 +13,8 @@ struct ReaderApp: App {
             BookSourceRecord.self,
             ReplaceRuleRecord.self,
             BookmarkRecord.self,
-            BookGroupRecord.self
+            BookGroupRecord.self,
+            RssSourceRecord.self
         ])
         let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         do {
@@ -64,6 +65,15 @@ struct ReaderApp: App {
                 importAlertMessage = "成功导入 \(sources.count) 个书源"
             } catch {
                 importAlertMessage = "书源导入失败：\(error.localizedDescription)"
+            }
+        } else if ext == "zip" {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                importAlertMessage = try BackupManager.restoreFromBackupZIP(data: data, modelContext: context)
+            } catch {
+                importAlertMessage = "备份恢复失败：\(error.localizedDescription)"
             }
         } else if ["txt", "epub", "pdf"].contains(ext) {
             do {

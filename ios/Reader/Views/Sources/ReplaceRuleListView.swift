@@ -1,38 +1,30 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 import UIKit
 
-/// 替换净化规则管理界面（对齐安卓开源阅读替换净化：支持正则、作用域、标题/正文生效、剪贴板导入导出与实时测试）
+/// 替换净化规则管理界面（支持新建/编辑/开关、网络 URL/剪贴板/本地 JSON 导入导出与实时测试）
 struct ReplaceRuleListView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \ReplaceRuleRecord.sortOrder) private var rules: [ReplaceRuleRecord]
 
     @State private var showEditor: Bool = false
     @State private var editingRule: ReplaceRuleRecord? = nil
+    @State private var showURLImport: Bool = false
+    @State private var importURLText: String = ""
+    @State private var showFileImporter: Bool = false
     @State private var alertMessage: String? = nil
 
     var body: some View {
         ZStack {
-            LiquidAmbientBackground()
+            NeutralPageBackground()
 
             if rules.isEmpty {
-                VStack(spacing: 14) {
-                    Image(systemName: "wand.and.stars")
-                        .font(.system(size: 46))
-                        .foregroundStyle(Color.accentColor)
-                    Text("暂无替换净化规则")
-                        .font(.headline)
-                    Text("可添加正则或文本规则过滤网页广告、乱码与错别字，兼容安卓阅读 3.0 替换规则 JSON。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 36)
-                    Button("新建规则") {
-                        editingRule = nil
-                        showEditor = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
+                ContentUnavailableView(
+                    "暂无替换净化规则",
+                    systemImage: "wand.and.stars",
+                    description: Text("可添加正则或文本规则过滤网页广告、乱码与错别字，兼容安卓阅读 3.0 替换规则 JSON。")
+                )
             } else {
                 List {
                     ForEach(rules) { rule in
@@ -40,14 +32,14 @@ struct ReplaceRuleListView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
                                     Text(rule.name)
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(.headline)
                                     if rule.isRegex {
                                         Text("正则")
-                                            .font(.caption2)
+                                            .font(.caption2.weight(.medium))
                                             .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(Color.purple.opacity(0.16), in: Capsule())
-                                            .foregroundStyle(.purple)
+                                            .padding(.vertical, 2)
+                                            .background(Color(.tertiarySystemFill), in: Capsule())
+                                            .foregroundStyle(.secondary)
                                     }
                                 }
                                 Text(rule.pattern)
@@ -69,21 +61,19 @@ struct ReplaceRuleListView: View {
 
                             Spacer()
 
-                            Toggle("", isOn: Binding(
+                            Toggle("启用 \(rule.name)", isOn: Binding(
                                 get: { rule.isEnabled },
                                 set: { rule.isEnabled = $0; try? modelContext.save() }
                             ))
                             .labelsHidden()
                         }
-                        .listRowBackground(Color.clear)
                     }
                     .onDelete { offsets in
                         for idx in offsets { modelContext.delete(rules[idx]) }
                         try? modelContext.save()
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .listStyle(.insetGrouped)
             }
         }
         .navigationTitle("替换净化 (\(rules.count))")
@@ -98,10 +88,21 @@ struct ReplaceRuleListView: View {
                         Label("新建规则", systemImage: "plus")
                     }
                     Button {
+                        showURLImport = true
+                    } label: {
+                        Label("网络导入 (URL)", systemImage: "link.badge.plus")
+                    }
+                    Button {
                         importFromClipboard()
                     } label: {
                         Label("剪贴板导入 JSON", systemImage: "doc.on.clipboard")
                     }
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("本地文件导入 (.json)", systemImage: "folder.badge.plus")
+                    }
+                    Divider()
                     Button {
                         exportToClipboard()
                     } label: {
@@ -109,6 +110,27 @@ struct ReplaceRuleListView: View {
                     }
                 } label: {
                     Image(systemName: "plus.circle")
+                }
+                .accessibilityLabel("替换规则操作")
+            }
+        }
+        .alert("网络导入替换规则", isPresented: $showURLImport) {
+            TextField("输入替换规则 JSON 链接", text: $importURLText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("取消", role: .cancel) { importURLText = "" }
+            Button("导入") {
+                let url = importURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+                importURLText = ""
+                Task { await importFromURL(url) }
+            }
+        }
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.json, .plainText], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                if let data = try? Data(contentsOf: url) {
+                    decodeAndInsert(data: data)
                 }
             }
         }
@@ -127,11 +149,25 @@ struct ReplaceRuleListView: View {
         }
     }
 
+    private func importFromURL(_ urlStr: String) async {
+        guard !urlStr.isEmpty else { return }
+        do {
+            let data = try await NetworkClient.shared.fetchData(urlString: urlStr)
+            decodeAndInsert(data: data)
+        } catch {
+            alertMessage = "网络导入失败：\(error.localizedDescription)"
+        }
+    }
+
     private func importFromClipboard() {
         guard let text = UIPasteboard.general.string, let data = text.data(using: .utf8) else {
             alertMessage = "剪贴板为空"
             return
         }
+        decodeAndInsert(data: data)
+    }
+
+    private func decodeAndInsert(data: Data) {
         if let list = try? JSONDecoder().decode([LegadoReplaceRuleDTO].self, from: data) {
             for dto in list { modelContext.insert(dto.toRecord()) }
             try? modelContext.save()

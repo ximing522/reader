@@ -33,6 +33,7 @@ struct ReaderTheme: Identifiable, Hashable {
 
 enum PageTurnMode: String, CaseIterable, Identifiable {
     case slide = "slide"
+    case cover = "cover"
     case curl = "curl"
     case scroll = "scroll"
 
@@ -41,6 +42,7 @@ enum PageTurnMode: String, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .slide: return "左右平滑"
+        case .cover: return "覆盖翻页"
         case .curl: return "仿真翻页"
         case .scroll: return "上下滚动"
         }
@@ -49,6 +51,7 @@ enum PageTurnMode: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .slide: return "rectangle.portrait.on.rectangle.portrait"
+        case .cover: return "square.stack.fill"
         case .curl: return "book.pages"
         case .scroll: return "scroll"
         }

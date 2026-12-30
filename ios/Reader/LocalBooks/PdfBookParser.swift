@@ -91,14 +91,14 @@ enum PdfBookParser {
         return output.joined(separator: "\n\n")
     }
 
-    private static func collectOutline(_ node: PDFOutline, in doc: PDFDocument, into out: inout [(String, Int)]) {
+    private static func collectOutline(_ node: PDFOutline, in doc: PDFDocument, into out: inout [(title: String, pageIndex: Int)]) {
         for i in 0..<node.numberOfChildren {
             guard let child = node.child(at: i) else { continue }
             if let label = child.label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty,
                let page = child.destination?.page {
                 let pageIdx = doc.index(for: page)
                 if pageIdx != NSNotFound {
-                    out.append((label, pageIdx))
+                    out.append((title: label, pageIndex: pageIdx))
                 }
             }
             if child.numberOfChildren > 0 {

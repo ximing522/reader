@@ -1,7 +1,7 @@
 import SwiftUI
 import SwiftData
 
-/// 书籍详情页（对齐安卓开源阅读书籍详情：简介、目录、换源、缓存、净化开关、编辑、加入/移出书架）
+/// 书籍详情页（封面 Hero 区使用 Clear 变体 + ~35% 深色遮罩，内容层卡片严格不透明无玻璃，支持本地 TXT 目录规则/编码重解析）
 struct BookDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -17,6 +17,7 @@ struct BookDetailView: View {
     @State private var showChangeSource: Bool = false
     @State private var showChapterSheet: Bool = false
     @State private var showEditSheet: Bool = false
+    @State private var showTxtRuleSheet: Bool = false
     @State private var openReaderDirectly: Bool = false
 
     private var isInBookshelf: Bool {
@@ -29,11 +30,11 @@ struct BookDetailView: View {
 
     var body: some View {
         ZStack {
-            LiquidAmbientBackground()
+            NeutralPageBackground()
 
             ScrollView {
                 VStack(spacing: 16) {
-                    headerCard
+                    heroCoverHeader
                     actionBar
                     introCard
                     tocCard
@@ -76,59 +77,75 @@ struct BookDetailView: View {
         .sheet(isPresented: $showEditSheet) {
             EditBookInfoSheet(book: book)
         }
+        .sheet(isPresented: $showTxtRuleSheet) {
+            TxtReparseSheet(book: book) {
+                loadLocalChapters()
+                statusMessage = "已按新规则重新分章，共 \(chapters.count) 章"
+            }
+        }
         .fullScreenCover(isPresented: $openReaderDirectly) {
             ReaderView(book: book)
         }
     }
 
-    private var headerCard: some View {
-        HStack(alignment: .top, spacing: 16) {
-            BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 14)
-                .frame(width: 100, height: 138)
+    /// 封面照片背景 + 35% 深色遮罩 + Clear Liquid Glass 胶囊标签（严格遵循 Apple HIG Clear over Media 规范）
+    private var heroCoverHeader: some View {
+        ZStack {
+            BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 24)
+                .blur(radius: 26)
+                .scaleEffect(1.15)
+                .overlay(Color.black.opacity(0.35)) // 35% 深色遮罩保障亮封面文字清晰
 
-            VStack(alignment: .leading, spacing: 7) {
-                Text(book.name)
-                    .font(.title3.weight(.bold))
-                    .lineLimit(2)
+            HStack(alignment: .top, spacing: 16) {
+                BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 14)
+                    .frame(width: 98, height: 136)
 
-                Label(book.author, systemImage: "person.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(book.name)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
 
-                HStack(spacing: 6) {
-                    Text(book.originName)
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.accentColor.opacity(0.15), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                    Text(book.author)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.86))
 
-                    if let kind = book.kind, !kind.isEmpty {
-                        Text(kind.components(separatedBy: ",").first ?? kind)
+                    HStack(spacing: 6) {
+                        Text(book.originName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .liquidGlassCapsule(variant: .clearOverMedia)
+
+                        if let kind = book.kind, !kind.isEmpty {
+                            Text(kind.components(separatedBy: ",").first ?? kind)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .liquidGlassCapsule(variant: .clearOverMedia)
+                        }
+                    }
+
+                    if let wc = book.wordCount, !wc.isEmpty {
+                        Text("字数：\(wc)")
                             .font(.caption)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(.thinMaterial, in: Capsule())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.78))
+                    }
+
+                    if let latest = book.latestChapterTitle, !latest.isEmpty {
+                        Text("最新：\(latest)")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.82))
+                            .lineLimit(1)
                     }
                 }
-
-                if let wc = book.wordCount, !wc.isEmpty {
-                    Text("字数：\(wc)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                if let latest = book.latestChapterTitle, !latest.isEmpty {
-                    Text("最新：\(latest)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
+            .padding(18)
         }
-        .liquidGlassCard(cornerRadius: 24, padding: 16)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 
     private var actionBar: some View {
@@ -138,16 +155,15 @@ struct BookDetailView: View {
             } label: {
                 Label(isInBookshelf ? "已在书架" : "加入书架", systemImage: isInBookshelf ? "checkmark.circle.fill" : "plus.circle")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
-                    .liquidGlassCapsule(isSelected: false)
+                    .liquidGlassCapsule(isSelected: false, variant: .regular)
             }
             .buttonStyle(.plain)
 
             Button {
-                if !isInBookshelf {
-                    ensureInBookshelf()
-                }
+                if !isInBookshelf { ensureInBookshelf() }
                 triggerRead()
             } label: {
                 Label(book.durChapterIndex > 0 ? "继续阅读" : "开始阅读", systemImage: "book.fill")
@@ -155,7 +171,7 @@ struct BookDetailView: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
-                    .liquidGlassCapsule(isSelected: true)
+                    .liquidGlassCapsule(isSelected: true, variant: .regular)
             }
             .buttonStyle(.plain)
         }
@@ -163,30 +179,27 @@ struct BookDetailView: View {
 
     private var introCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("内容简介")
-                .font(.headline)
+            HIGSectionHeader(title: "内容简介")
             Text(book.displayIntro)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .lineSpacing(5)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .liquidGlassCard(cornerRadius: 22, padding: 16)
+        .contentSurfaceCard(cornerRadius: 20, padding: 16)
     }
 
     private var tocCard: some View {
         VStack(spacing: 12) {
             HStack {
-                Label("目录（共 \(max(chapters.count, book.totalChapterNum)) 章）", systemImage: "list.bullet")
-                    .font(.headline)
-                Spacer()
+                HIGSectionHeader(title: "目录", trailing: "共 \(max(chapters.count, book.totalChapterNum)) 章")
                 if isLoadingInfo {
                     ProgressView().scaleEffect(0.8)
                 } else {
                     Button("查看目录") {
                         showChapterSheet = true
                     }
-                    .font(.subheadline.weight(.medium))
+                    .font(.subheadline.weight(.semibold))
                 }
             }
 
@@ -197,16 +210,27 @@ struct BookDetailView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if !book.isLocal {
+            if book.isLocalTxt {
+                Button {
+                    showTxtRuleSheet = true
+                } label: {
+                    Label("切换 TXT 目录正则 / 文本编码", systemImage: "text.magnifyingglass")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .liquidGlassCapsule(variant: .regular)
+                }
+                .buttonStyle(.plain)
+            } else if !book.isLocal {
                 HStack(spacing: 10) {
                     Button {
                         showChangeSource = true
                     } label: {
                         Label("换源", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .liquidGlassCapsule()
+                            .padding(.vertical, 9)
+                            .liquidGlassCapsule(variant: .regular)
                     }
                     .buttonStyle(.plain)
 
@@ -214,10 +238,10 @@ struct BookDetailView: View {
                         Task { await refreshBookInfoAndToc() }
                     } label: {
                         Label("刷新目录", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .liquidGlassCapsule()
+                            .padding(.vertical, 9)
+                            .liquidGlassCapsule(variant: .regular)
                     }
                     .buttonStyle(.plain)
 
@@ -227,16 +251,16 @@ struct BookDetailView: View {
                         Button("清除本书缓存", role: .destructive) { clearBookCache() }
                     } label: {
                         Label("离线缓存", systemImage: "arrow.down.circle")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .liquidGlassCapsule()
+                            .padding(.vertical, 9)
+                            .liquidGlassCapsule(variant: .regular)
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-        .liquidGlassCard(cornerRadius: 22, padding: 16)
+        .contentSurfaceCard(cornerRadius: 20, padding: 16)
     }
 
     private var optionsCard: some View {
@@ -254,7 +278,7 @@ struct BookDetailView: View {
             }
         }
         .font(.subheadline)
-        .liquidGlassCard(cornerRadius: 22, padding: 16)
+        .contentSurfaceCard(cornerRadius: 20, padding: 16)
     }
 
     // MARK: - 业务逻辑
@@ -366,6 +390,101 @@ struct BookDetailView: View {
         }
         try? modelContext.save()
         statusMessage = "已清除本书缓存"
+    }
+}
+
+/// 本地 TXT 重新分章正则与编码切换弹窗（对齐安卓阅读 TXT 目录规则）
+struct TxtReparseSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.modelContext) private var modelContext
+    let book: Book
+    let onReparsed: () -> Void
+
+    @State private var selectedCharset: String = "自动识别"
+    @State private var customRegex: String = ""
+    @State private var errorMsg: String? = nil
+
+    private let charsets = ["自动识别", "UTF-8", "GB18030", "Big5", "UTF-16"]
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("文件字符编码") {
+                    Picker("编码格式", selection: $selectedCharset) {
+                        ForEach(charsets, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                Section("预设分章规则（点击立即应用）") {
+                    ForEach(TxtBookParser.defaultPresets) { preset in
+                        Button {
+                            reparse(pattern: preset.pattern)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(preset.name).foregroundStyle(.primary)
+                                Text(preset.pattern).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                Section("自定义章节正则表达式") {
+                    TextField("例如：^第\\d+章.*", text: $customRegex)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("按自定义正则重新分章") {
+                        reparse(pattern: customRegex.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    .disabled(customRegex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let errorMsg {
+                    Section {
+                        Text(errorMsg).foregroundStyle(.red).font(.caption)
+                    }
+                }
+            }
+            .navigationTitle("TXT 目录与编码设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                selectedCharset = book.charset ?? "自动识别"
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+        }
+    }
+
+    private func reparse(pattern: String) {
+        guard let fileURL = book.localFileURL else {
+            errorMsg = "本地文件不存在"
+            return
+        }
+        do {
+            let preferred = (selectedCharset == "自动识别") ? nil : selectedCharset
+            let (text, detected) = try TxtBookParser.readText(from: fileURL, preferredCharset: preferred)
+            let parsed = TxtBookParser.parseChapters(bookUrl: book.bookUrl, text: text, customPattern: pattern.isEmpty ? nil : pattern)
+            let targetUrl = book.bookUrl
+            let old = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
+            for item in old { modelContext.delete(item) }
+            for ch in parsed {
+                modelContext.insert(BookChapter(
+                    bookUrl: targetUrl,
+                    url: ch.url,
+                    title: ch.title,
+                    index: ch.index,
+                    startOffset: ch.startOffset,
+                    endOffset: ch.endOffset,
+                    isDownloaded: true
+                ))
+            }
+            book.charset = detected
+            book.totalChapterNum = parsed.count
+            book.latestChapterTitle = parsed.last?.title
+            book.durChapterIndex = min(book.durChapterIndex, max(parsed.count - 1, 0))
+            try modelContext.save()
+            onReparsed()
+            dismiss()
+        } catch {
+            errorMsg = "重新解析失败：\(error.localizedDescription)"
+        }
     }
 }
 

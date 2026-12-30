@@ -3,7 +3,7 @@ import AVFoundation
 import MediaPlayer
 import Observation
 
-/// 原生后台锁屏听书服务（AVSpeechSynthesizer + AVAudioSession + 锁屏 NowPlaying 控制）
+/// 原生后台锁屏听书服务（AVSpeechSynthesizer + AVAudioSession + 锁屏 NowPlaying 控制 + 定时关闭）
 @Observable
 final class TTSService {
     static let shared = TTSService()
@@ -14,10 +14,12 @@ final class TTSService {
     @ObservationIgnored private var currentParagraphIndex: Int = 0
     @ObservationIgnored private var currentBookTitle: String = ""
     @ObservationIgnored private var currentChapterTitle: String = ""
+    @ObservationIgnored private var sleepTimer: Timer?
 
     var isSpeaking: Bool = false
     var isPaused: Bool = false
     var activeParagraphText: String = ""
+    var sleepTimerRemainingSeconds: Int = 0
 
     @ObservationIgnored var onChapterFinished: (() -> Void)?
     @ObservationIgnored var onPreviousChapterRequested: (() -> Void)?
@@ -39,8 +41,33 @@ final class TTSService {
         AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("zh") }
     }
 
+    var sleepTimerLabel: String? {
+        guard sleepTimerRemainingSeconds > 0 else { return nil }
+        let mins = sleepTimerRemainingSeconds / 60
+        let secs = sleepTimerRemainingSeconds % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    func setSleepTimer(minutes: Int) {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        if minutes <= 0 {
+            sleepTimerRemainingSeconds = 0
+            return
+        }
+        sleepTimerRemainingSeconds = minutes * 60
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.sleepTimerRemainingSeconds > 1 {
+                self.sleepTimerRemainingSeconds -= 1
+            } else {
+                self.stop()
+            }
+        }
+    }
+
     func startSpeaking(text: String, bookTitle: String, chapterTitle: String) {
-        stop()
+        synthesizer.stopSpeaking(at: .immediate)
         configureAudioSession()
 
         self.currentBookTitle = bookTitle
@@ -72,6 +99,9 @@ final class TTSService {
 
     func stop() {
         synthesizer.stopSpeaking(at: .immediate)
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepTimerRemainingSeconds = 0
         paragraphs = []
         currentParagraphIndex = 0
         isSpeaking = false
@@ -151,7 +181,7 @@ final class TTSService {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
         ]
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentParagraphIndex)
-        info[MPNowPlayingInfoPropertyPlaybackDuration] = Double(max(paragraphs.count, 1))
+        info[MPMediaItemPropertyPlaybackDuration] = Double(max(paragraphs.count, 1))
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }

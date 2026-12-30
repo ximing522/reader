@@ -1,7 +1,7 @@
 import SwiftUI
 import SwiftData
 
-/// 书源编辑器与实时全流程调试器（对齐安卓开源阅读书源编辑 + 书源调试）
+/// 书源编辑器与全模式实时调试器（对齐安卓开源阅读：可视化规则、JSON 源码、调试搜索 / 发现 URL / 详情 URL）
 struct BookSourceEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -12,7 +12,7 @@ struct BookSourceEditorView: View {
     @State private var source = LegadoBookSource()
     @State private var rawJSONText: String = ""
 
-    @State private var debugKeyword: String = "凡人修仙传"
+    @State private var debugInput: String = "凡人修仙传"
     @State private var debugLogs: [String] = []
     @State private var isDebugging: Bool = false
     @State private var errorAlert: String? = nil
@@ -47,18 +47,14 @@ struct BookSourceEditorView: View {
         .navigationTitle(existingRecord == nil ? "新建书源" : source.bookSourceName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("取消") { dismiss() }
-            }
-            ToolbarItem(placement: .confirmationAction) {
-                Button("保存") { saveSource() }
-            }
+            ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) { Button("保存") { saveSource() } }
         }
         .onAppear {
             if let existing = existingRecord, let decoded = existing.toLegadoSource() {
                 source = decoded
                 if let key = decoded.ruleSearch?.checkKeyWord, !key.isEmpty {
-                    debugKeyword = key
+                    debugInput = key
                 }
             }
             syncSourceToJSON()
@@ -78,15 +74,10 @@ struct BookSourceEditorView: View {
             Section("基础信息") {
                 TextField("书源名称", text: $source.bookSourceName)
                 TextField("书源地址 (bookSourceUrl)", text: $source.bookSourceUrl)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
                 TextField("分组", text: optionalBinding(\.bookSourceGroup))
                 TextField("搜索地址 (searchUrl)", text: optionalBinding(\.searchUrl))
-                    .textInputAutocapitalization(.never)
                 TextField("发现地址 (exploreUrl)", text: optionalBinding(\.exploreUrl))
-                    .textInputAutocapitalization(.never)
                 TextField("请求头 (header JSON)", text: optionalBinding(\.header))
-                    .textInputAutocapitalization(.never)
                 Toggle("启用书源", isOn: $source.enabled)
                 Toggle("启用发现", isOn: $source.enabledExplore)
             }
@@ -136,20 +127,27 @@ struct BookSourceEditorView: View {
 
     private var debuggerView: some View {
         VStack(spacing: 12) {
-            HStack {
-                TextField("输入测试搜索词（如：凡人修仙传）", text: $debugKeyword)
-                    .textFieldStyle(.roundedBorder)
-                Button {
-                    runDebug()
-                } label: {
-                    if isDebugging {
-                        ProgressView()
-                    } else {
-                        Text("开始调试")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    TextField("搜索词 / 发现URL(标题::URL) / 详情URL", text: $debugInput)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        runDebug()
+                    } label: {
+                        if isDebugging {
+                            ProgressView()
+                        } else {
+                            Text("开始调试")
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isDebugging || debugInput.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(isDebugging || debugKeyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                Text("提示：输入关键词调试搜索；输入 http(s)://... 直接调试书籍详情、目录与首章正文；输入 标题::URL 调试发现规则。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -166,7 +164,7 @@ struct BookSourceEditorView: View {
                 }
                 .padding(14)
             }
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentSurfaceCard(cornerRadius: 16, padding: 0)
             .padding(.horizontal, 16)
             .padding(.bottom, 12)
         }
@@ -266,17 +264,40 @@ struct BookSourceEditorView: View {
         debugLogs = []
         isDebugging = true
         let targetSource = source
-        let key = debugKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = debugInput.trimmingCharacters(in: .whitespacesAndNewlines)
 
         Task {
-            await WebBookService.shared.debugSource(source: targetSource, keyword: key) { msg in
-                Task { @MainActor in
-                    debugLogs.append(msg)
+            let log: @Sendable (String) -> Void = { msg in
+                Task { @MainActor in debugLogs.append(msg) }
+            }
+            if key.contains("::") {
+                let urlPart = key.components(separatedBy: "::").dropFirst().joined(separator: "::")
+                log("开始调试发现频道: \(urlPart)")
+                do {
+                    let books = try await WebBookService.shared.exploreBooks(source: targetSource, exploreUrl: urlPart, page: 1)
+                    log("✓ 发现解析成功，共 \(books.count) 本书")
+                    if let first = books.first {
+                        log("  首本: 《\(first.name)》 \(first.bookUrl)")
+                    }
+                } catch {
+                    log("✗ 发现调试异常: \(error.localizedDescription)")
                 }
+            } else if key.hasPrefix("http://") || key.hasPrefix("https://") {
+                log("开始调试详情页 URL: \(key)")
+                do {
+                    let info = try await WebBookService.shared.fetchBookInfo(bookUrl: key, source: targetSource, log: log)
+                    let chapters = try await WebBookService.shared.fetchChapterList(bookUrl: key, tocUrl: info.tocUrl, source: targetSource, log: log)
+                    if let first = chapters.first {
+                        let content = try await WebBookService.shared.fetchChapterContent(chapterUrl: first.url, baseUrl: first.baseUrl, source: targetSource, log: log)
+                        log("✓ 首章正文预览:\n\(String(content.prefix(200)))")
+                    }
+                } catch {
+                    log("✗ 详情调试异常: \(error.localizedDescription)")
+                }
+            } else {
+                await WebBookService.shared.debugSource(source: targetSource, keyword: key, onLog: log)
             }
-            await MainActor.run {
-                isDebugging = false
-            }
+            await MainActor.run { isDebugging = false }
         }
     }
 }

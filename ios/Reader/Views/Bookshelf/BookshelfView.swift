@@ -2,7 +2,7 @@ import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
 
-/// 书架主页（支持自定义分组、网格/列表切换、并发刷新章节与未读角标、本地 TXT/EPUB/PDF 导入、网址添加、长按菜单）
+/// 书架主页（遵循 Apple HIG：功能层分段/批量栏用 Liquid Glass，书架列表卡片用中性不透明底色，封面角标用 Clear 变体加遮罩）
 struct BookshelfView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \Book.durChapterTime, order: .reverse) private var allBooks: [Book]
@@ -14,6 +14,11 @@ struct BookshelfView: View {
     @State private var searchText: String = ""
     @State private var isRefreshing: Bool = false
     @State private var refreshProgress: String = ""
+
+    // 批量管理模式（对齐安卓阅读「书架管理」）
+    @State private var isBatchManaging: Bool = false
+    @State private var selectedBookUrls: Set<String> = []
+    @State private var showBatchGroupSheet: Bool = false
 
     @State private var showFileImporter: Bool = false
     @State private var showGroupManager: Bool = false
@@ -51,8 +56,8 @@ struct BookshelfView: View {
     }
 
     var body: some View {
-        ZStack {
-            LiquidAmbientBackground()
+        ZStack(alignment: .bottom) {
+            NeutralPageBackground()
 
             VStack(spacing: 0) {
                 groupFilterBar
@@ -88,62 +93,98 @@ struct BookshelfView: View {
                     }
                 }
             }
+
+            if isBatchManaging {
+                batchManagementBar
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .navigationTitle("书架")
+        .navigationTitle(isBatchManaging ? "已选 \(selectedBookUrls.count) 本" : "书架")
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $searchText, prompt: "筛选书架书名或作者")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                HStack(spacing: 10) {
-                    Button {
-                        Task { await refreshBookshelfUpdates() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+            ToolbarItem(placement: .topBarLeading) {
+                if isBatchManaging {
+                    Button(selectedBookUrls.count == filteredBooks.count ? "取消全选" : "全选") {
+                        if selectedBookUrls.count == filteredBooks.count {
+                            selectedBookUrls.removeAll()
+                        } else {
+                            selectedBookUrls = Set(filteredBooks.map(\.bookUrl))
+                        }
                     }
-                    .disabled(isRefreshing)
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                if isBatchManaging {
+                    Button("完成") {
+                        withAnimation {
+                            isBatchManaging = false
+                            selectedBookUrls.removeAll()
+                        }
+                    }
+                    .fontWeight(.semibold)
+                } else {
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await refreshBookshelfUpdates() }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(isRefreshing)
 
-                    Menu {
-                        Button {
-                            showFileImporter = true
-                        } label: {
-                            Label("导入本地书籍 (TXT/EPUB/PDF)", systemImage: "doc.badge.plus")
-                        }
-                        Button {
-                            showAddByURL = true
-                        } label: {
-                            Label("通过网址添加书籍", systemImage: "link.badge.plus")
-                        }
-                        Divider()
-                        Button {
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                                settings.bookshelfLayout = (settings.bookshelfLayout == .grid) ? .list : .grid
+                        Menu {
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("导入本地书籍 (TXT/EPUB/PDF)", systemImage: "doc.badge.plus")
                             }
-                        } label: {
-                            Label(
-                                settings.bookshelfLayout == .grid ? "切换列表视图" : "切换网格视图",
-                                systemImage: settings.bookshelfLayout == .grid ? "list.bullet" : "square.grid.3x3"
-                            )
-                        }
-                        Menu("排序方式") {
-                            ForEach(BookshelfSortOrder.allCases) { order in
-                                Button {
-                                    settings.bookshelfSort = order
-                                } label: {
-                                    if settings.bookshelfSort == order {
-                                        Label(order.rawValue, systemImage: "checkmark")
-                                    } else {
-                                        Text(order.rawValue)
+                            Button {
+                                showAddByURL = true
+                            } label: {
+                                Label("通过网址添加书籍", systemImage: "link.badge.plus")
+                            }
+                            Divider()
+                            Button {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                    isBatchManaging = true
+                                    selectedBookUrls.removeAll()
+                                }
+                            } label: {
+                                Label("书架批量管理", systemImage: "checklist")
+                            }
+                            Button {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    settings.bookshelfLayout = (settings.bookshelfLayout == .grid) ? .list : .grid
+                                }
+                            } label: {
+                                Label(
+                                    settings.bookshelfLayout == .grid ? "切换列表视图" : "切换网格视图",
+                                    systemImage: settings.bookshelfLayout == .grid ? "list.bullet" : "square.grid.3x3"
+                                )
+                            }
+                            Menu("排序方式") {
+                                ForEach(BookshelfSortOrder.allCases) { order in
+                                    Button {
+                                        settings.bookshelfSort = order
+                                    } label: {
+                                        if settings.bookshelfSort == order {
+                                            Label(order.rawValue, systemImage: "checkmark")
+                                        } else {
+                                            Text(order.rawValue)
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Button {
-                            showGroupManager = true
+                            Button {
+                                showGroupManager = true
+                            } label: {
+                                Label("分组管理", systemImage: "folder.badge.gearshape")
+                            }
                         } label: {
-                            Label("分组管理", systemImage: "folder.badge.gearshape")
+                            Image(systemName: "ellipsis.circle")
                         }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
                     }
                 }
             }
@@ -198,7 +239,14 @@ struct BookshelfView: View {
             GroupManageSheet()
         }
         .sheet(item: $assignGroupBook) { book in
-            AssignGroupSheet(book: book)
+            AssignGroupSheet(books: [book])
+        }
+        .sheet(isPresented: $showBatchGroupSheet) {
+            let targets = allBooks.filter { selectedBookUrls.contains($0.bookUrl) }
+            AssignGroupSheet(books: targets) {
+                isBatchManaging = false
+                selectedBookUrls.removeAll()
+            }
         }
         .alert("通过网址添加书籍", isPresented: $showAddByURL) {
             TextField("输入书籍详情页 URL", text: $addURLText)
@@ -223,7 +271,7 @@ struct BookshelfView: View {
         }
     }
 
-    // MARK: - 分组悬浮胶囊栏
+    // MARK: - 功能层：Liquid Glass 分组筛选胶囊条（Regular 变体）
 
     private var groupFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -242,7 +290,7 @@ struct BookshelfView: View {
     private func groupPill(title: String, id: Int) -> some View {
         let selected = selectedGroupId == id
         return Button {
-            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
                 selectedGroupId = id
             }
         } label: {
@@ -251,41 +299,86 @@ struct BookshelfView: View {
                 .foregroundStyle(selected ? .white : .primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .liquidGlassCapsule(isSelected: selected)
+                .liquidGlassCapsule(isSelected: selected, variant: .regular)
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - 网格视图
+    // MARK: - 批量管理悬浮功能条（Liquid Glass Regular）
+
+    private var batchManagementBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                showBatchGroupSheet = true
+            } label: {
+                Label("移动分组", systemImage: "folder")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+            .disabled(selectedBookUrls.isEmpty)
+
+            Divider().frame(height: 22)
+
+            Button(role: .destructive) {
+                let targets = allBooks.filter { selectedBookUrls.contains($0.bookUrl) }
+                for b in targets { deleteBook(b) }
+                selectedBookUrls.removeAll()
+                isBatchManaging = false
+            } label: {
+                Label("移出书架", systemImage: "trash")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            }
+            .disabled(selectedBookUrls.isEmpty)
+        }
+        .liquidGlassSurface(variant: .regular, cornerRadius: 24, padding: 8)
+    }
+
+    // MARK: - 内容层：网格视图（仅封面角标使用 Clear over Media 变体）
 
     private var gridContent: some View {
         let columns = [GridItem(.adaptive(minimum: 102, maximum: 130), spacing: 14)]
         return LazyVGrid(columns: columns, spacing: 18) {
             ForEach(filteredBooks) { book in
+                let isSelected = selectedBookUrls.contains(book.bookUrl)
                 Button {
-                    readingBook = book
+                    if isBatchManaging {
+                        toggleSelection(book)
+                    } else {
+                        readingBook = book
+                    }
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
                         ZStack(alignment: .topTrailing) {
                             BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 14)
                                 .aspectRatio(0.72, contentMode: .fit)
 
-                            // 未读章节数 / 置顶角标
-                            HStack(spacing: 3) {
-                                if book.isPinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundStyle(.white)
+                            // 封面照片上的浮标：采用 Clear 变体 + ~35% 深色遮罩保证亮背景对比度
+                            HStack(spacing: 4) {
+                                if isBatchManaging {
+                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundStyle(isSelected ? Color.accentColor : .white)
                                         .padding(4)
-                                        .background(Color.orange, in: Circle())
-                                }
-                                if book.unreadChapterCount > 0 {
-                                    Text("\(min(book.unreadChapterCount, 999))")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(book.lastCheckCount > 0 ? Color.red : Color.accentColor, in: Capsule())
+                                        .liquidGlassCapsule(variant: .clearOverMedia)
+                                } else {
+                                    if book.isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .padding(5)
+                                            .liquidGlassCapsule(variant: .clearOverMedia)
+                                    }
+                                    if book.unreadChapterCount > 0 {
+                                        Text("\(min(book.unreadChapterCount, 999))")
+                                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .liquidGlassCapsule(variant: .clearOverMedia)
+                                    }
                                 }
                             }
                             .padding(6)
@@ -304,7 +397,9 @@ struct BookshelfView: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .contextMenu { bookContextMenu(for: book) }
+                .contextMenu {
+                    if !isBatchManaging { bookContextMenu(for: book) }
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -312,24 +407,35 @@ struct BookshelfView: View {
         .padding(.bottom, 24)
     }
 
-    // MARK: - 列表视图
+    // MARK: - 内容层：列表视图（不透明中性系统卡片，零玻璃材质）
 
     private var listContent: some View {
-        LazyVStack(spacing: 12) {
+        LazyVStack(spacing: 10) {
             ForEach(filteredBooks) { book in
+                let isSelected = selectedBookUrls.contains(book.bookUrl)
                 Button {
-                    readingBook = book
+                    if isBatchManaging {
+                        toggleSelection(book)
+                    } else {
+                        readingBook = book
+                    }
                 } label: {
                     HStack(spacing: 14) {
+                        if isBatchManaging {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        }
+
                         BookCoverView(coverUrl: book.displayCover, title: book.name, author: book.author, cornerRadius: 10)
-                            .frame(width: 62, height: 86)
+                            .frame(width: 60, height: 84)
 
                         VStack(alignment: .leading, spacing: 5) {
                             HStack {
                                 if book.isPinned {
                                     Image(systemName: "pin.fill")
                                         .font(.caption2)
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(.secondary)
                                 }
                                 Text(book.name)
                                     .font(.headline)
@@ -338,7 +444,7 @@ struct BookshelfView: View {
                                 Spacer()
                                 if book.unreadChapterCount > 0 {
                                     Text("\(book.unreadChapterCount)")
-                                        .font(.caption2.bold())
+                                        .font(.caption2.bold().monospacedDigit())
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
@@ -347,7 +453,7 @@ struct BookshelfView: View {
                             }
 
                             HStack(spacing: 6) {
-                                Label(book.author, systemImage: "person")
+                                Text(book.author)
                                 Text("·")
                                 Text(book.originName)
                             }
@@ -368,15 +474,25 @@ struct BookshelfView: View {
                             }
                         }
                     }
-                    .liquidGlassCard(cornerRadius: 20, padding: 12)
+                    .contentSurfaceCard(cornerRadius: 20, padding: 12)
                 }
                 .buttonStyle(.plain)
-                .contextMenu { bookContextMenu(for: book) }
+                .contextMenu {
+                    if !isBatchManaging { bookContextMenu(for: book) }
+                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
         .padding(.bottom, 24)
+    }
+
+    private func toggleSelection(_ book: Book) {
+        if selectedBookUrls.contains(book.bookUrl) {
+            selectedBookUrls.remove(book.bookUrl)
+        } else {
+            selectedBookUrls.insert(book.bookUrl)
+        }
     }
 
     @ViewBuilder
@@ -424,26 +540,24 @@ struct BookshelfView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("取消") {
-                mgr.cancel()
-            }
-            .font(.caption.weight(.medium))
-            .buttonStyle(.bordered)
+            Button("取消") { mgr.cancel() }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.bordered)
         }
-        .liquidGlassCard(cornerRadius: 16, padding: 10)
+        .contentSurfaceCard(cornerRadius: 16, padding: 10)
     }
 
     private var emptyStateView: some View {
         VStack(spacing: 18) {
             Spacer()
             Image(systemName: "books.vertical.fill")
-                .font(.system(size: 54))
-                .foregroundStyle(Color.accentColor.gradient)
+                .font(.system(size: 48))
+                .foregroundStyle(Color.accentColor)
                 .padding(22)
-                .liquidGlassCard(cornerRadius: 28, padding: 0)
+                .contentSurfaceCard(cornerRadius: 26, padding: 0)
 
             Text("书架空空如也")
-                .font(.title3.weight(.semibold))
+                .font(.title2.weight(.bold))
 
             Text("导入本地 TXT / EPUB / PDF 书籍，或在「书源」导入 Legado 书源后前往「发现」搜索在线小说。")
                 .font(.subheadline)
@@ -459,7 +573,7 @@ struct BookshelfView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 12)
-                    .liquidGlassCapsule(isSelected: true)
+                    .liquidGlassCapsule(isSelected: true, variant: .regular)
             }
             .buttonStyle(.plain)
             Spacer()
@@ -513,9 +627,7 @@ struct BookshelfView: View {
         let existing = (try? modelContext.fetch(FetchDescriptor<BookChapter>(predicate: #Predicate<BookChapter> { $0.bookUrl == targetUrl }))) ?? []
         let cachedByUrl = Dictionary(existing.map { ($0.url, $0.cachedContent) }, uniquingKeysWith: { first, _ in first })
 
-        for old in existing {
-            modelContext.delete(old)
-        }
+        for old in existing { modelContext.delete(old) }
         for ch in parsed {
             let cached = cachedByUrl[ch.url] ?? nil
             modelContext.insert(BookChapter(
@@ -591,12 +703,14 @@ struct BookshelfView: View {
     }
 }
 
-/// 分组管理弹窗
+/// 分组管理弹窗（支持新建、重命名、显隐与删除）
 struct GroupManageSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \BookGroupRecord.sortOrder) private var groups: [BookGroupRecord]
     @State private var newGroupName: String = ""
+    @State private var renamingGroup: BookGroupRecord? = nil
+    @State private var renameText: String = ""
 
     var body: some View {
         NavigationStack {
@@ -615,13 +729,17 @@ struct GroupManageSheet: View {
                         .disabled(newGroupName.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
-                Section("已有分组") {
+                Section("已有分组（点击可重命名）") {
                     if groups.isEmpty {
                         Text("暂无自定义分组").foregroundStyle(.secondary)
                     } else {
                         ForEach(groups) { g in
                             HStack {
-                                Text(g.name)
+                                Button(g.name) {
+                                    renamingGroup = g
+                                    renameText = g.name
+                                }
+                                .foregroundStyle(.primary)
                                 Spacer()
                                 Toggle("", isOn: Binding(
                                     get: { g.isVisible },
@@ -631,9 +749,7 @@ struct GroupManageSheet: View {
                             }
                         }
                         .onDelete { offsets in
-                            for idx in offsets {
-                                modelContext.delete(groups[idx])
-                            }
+                            for idx in offsets { modelContext.delete(groups[idx]) }
                             try? modelContext.save()
                         }
                     }
@@ -646,46 +762,61 @@ struct GroupManageSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
+            .alert("重命名分组", isPresented: Binding(
+                get: { renamingGroup != nil },
+                set: { if !$0 { renamingGroup = nil } }
+            )) {
+                TextField("新分组名称", text: $renameText)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, let g = renamingGroup {
+                        g.name = trimmed
+                        try? modelContext.save()
+                    }
+                }
+            }
         }
     }
 }
 
-/// 移动书籍分组弹窗
+/// 移动书籍分组弹窗（支持单本或批量）
 struct AssignGroupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \BookGroupRecord.sortOrder) private var groups: [BookGroupRecord]
-    let book: Book
+    let books: [Book]
+    var onDone: (() -> Void)? = nil
 
     var body: some View {
         NavigationStack {
             List {
                 Button {
-                    book.groupId = 0
-                    try? modelContext.save()
-                    dismiss()
+                    assign(groupId: 0)
                 } label: {
                     HStack {
                         Text("未分组")
                         Spacer()
-                        if book.groupId == 0 { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                        if books.count == 1 && books[0].groupId == 0 {
+                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                        }
                     }
                 }
                 ForEach(groups) { g in
                     Button {
-                        book.groupId = g.groupId
-                        try? modelContext.save()
-                        dismiss()
+                        assign(groupId: g.groupId)
                     } label: {
                         HStack {
                             Text(g.name)
                             Spacer()
-                            if book.groupId == g.groupId { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                            if books.count == 1 && books[0].groupId == g.groupId {
+                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                            }
                         }
                     }
                 }
             }
-            .navigationTitle("移动到分组")
+            .navigationTitle("移动到分组 (\(books.count) 本)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -693,5 +824,14 @@ struct AssignGroupSheet: View {
                 }
             }
         }
+    }
+
+    private func assign(groupId: Int) {
+        for book in books {
+            book.groupId = groupId
+        }
+        try? modelContext.save()
+        onDone?()
+        dismiss()
     }
 }

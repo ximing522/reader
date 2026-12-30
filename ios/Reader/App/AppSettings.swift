@@ -60,6 +60,18 @@ final class AppSettings {
     var chineseConvertMode: Int { // 0: 原文, 1: 转简体, 2: 转繁体
         didSet { defaults.set(chineseConvertMode, forKey: "reader_chineseConvertMode") }
     }
+    var followSystemBrightness: Bool {
+        didSet { defaults.set(followSystemBrightness, forKey: "reader_followSystemBrightness") }
+    }
+    var customBrightness: Double {
+        didSet { defaults.set(customBrightness, forKey: "reader_customBrightness") }
+    }
+    var autoPageInterval: Double { // 自动翻页间隔（秒）
+        didSet { defaults.set(autoPageInterval, forKey: "reader_autoPageInterval") }
+    }
+    var exactSearchOnly: Bool { // 精准搜索开关（对齐安卓阅读）
+        didSet { defaults.set(exactSearchOnly, forKey: "search_exactOnly") }
+    }
 
     // MARK: - 听书 TTS 设置
     var ttsRate: Float {
@@ -110,6 +122,12 @@ final class AppSettings {
         self.keepScreenAwake = defaults.object(forKey: "reader_keepScreenAwake") as? Bool ?? true
         self.indentParagraph = defaults.object(forKey: "reader_indentParagraph") as? Bool ?? true
         self.chineseConvertMode = defaults.integer(forKey: "reader_chineseConvertMode")
+        self.followSystemBrightness = defaults.object(forKey: "reader_followSystemBrightness") as? Bool ?? true
+        let storedBright = defaults.double(forKey: "reader_customBrightness")
+        self.customBrightness = storedBright > 0 ? storedBright : 0.6
+        let storedInterval = defaults.double(forKey: "reader_autoPageInterval")
+        self.autoPageInterval = storedInterval > 0 ? storedInterval : 8.0
+        self.exactSearchOnly = defaults.bool(forKey: "search_exactOnly")
 
         let storedRate = defaults.float(forKey: "tts_rate")
         self.ttsRate = storedRate > 0 ? storedRate : 0.52

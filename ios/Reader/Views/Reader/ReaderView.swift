@@ -2,7 +2,8 @@ import SwiftUI
 import SwiftData
 import UIKit
 
-/// 原生沉浸式阅读器（支持仿真/平滑/滚动三种翻页、TextKit 精准分页、预加载下一章、换源、书签、替换净化与锁屏听书）
+/// 原生沉浸式阅读器（仿真/覆盖/平滑/滚动 4 种翻页、TextKit 分页、全文搜索、自动翻页、换源、书签、替换净化直达、听书定时关闭）
+/// 视觉遵循 Apple HIG：正文画布纯色无玻璃，顶部/底部悬浮 HUD 与听书控制条采用功能层 Liquid Glass Regular 变体。
 struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -26,9 +27,14 @@ struct ReaderView: View {
     @State private var errorMessage: String? = nil
     @State private var showHUD: Bool = false
 
+    @State private var isAutoPaging: Bool = false
+    @State private var autoPageTask: Task<Void, Never>? = nil
+
     @State private var showChapterList: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showChangeSource: Bool = false
+    @State private var showBookSearch: Bool = false
+    @State private var showReplaceRules: Bool = false
     @State private var showAddBookmarkAlert: Bool = false
     @State private var bookmarkNote: String = ""
     @State private var toastMessage: String? = nil
@@ -56,8 +62,7 @@ struct ReaderView: View {
                 ZStack {
                     if isLoading && currentPurifiedContent.isEmpty {
                         VStack(spacing: 12) {
-                            ProgressView()
-                                .tint(theme.textColor)
+                            ProgressView().tint(theme.textColor)
                             Text("正在加载章节正文…")
                                 .font(.subheadline)
                                 .foregroundStyle(theme.secondaryTextColor)
@@ -102,32 +107,49 @@ struct ReaderView: View {
                 }
             }
 
-            // 听书悬浮玻璃条
+            // 自动翻页悬浮指示胶囊
+            if isAutoPaging {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 12) {
+                        Label("自动翻页中（每 \(Int(settings.autoPageInterval)) 秒）", systemImage: "play.circle.fill")
+                            .font(.caption.weight(.semibold))
+                        Button("停止") { stopAutoPaging() }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule(variant: .regular)
+                    .padding(.bottom, showHUD ? 160 : 26)
+                }
+            }
+
+            // 听书悬浮功能层 Liquid Glass 控制条（含定时关闭与上下章控制）
             if tts.isSpeaking {
                 VStack {
                     Spacer()
                     ttsFloatingBar
                         .padding(.horizontal, 16)
-                        .padding(.bottom, showHUD ? 156 : 24)
+                        .padding(.bottom, showHUD ? 160 : 24)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Toast 轻提示
             if let toastMessage {
                 VStack {
                     Text(toastMessage)
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 9)
-                        .liquidGlassCapsule()
+                        .liquidGlassCapsule(variant: .regular)
                         .padding(.top, 64)
                     Spacer()
                 }
                 .transition(.opacity)
             }
 
-            // iOS 26/27 Liquid Glass 上下悬浮 HUD 控制栏
+            // 功能层 Liquid Glass 上下悬浮 HUD
             if showHUD {
                 VStack {
                     topGlassHUD
@@ -141,18 +163,18 @@ struct ReaderView: View {
         .preferredColorScheme(theme.isDark ? .dark : .light)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
+            if !settings.followSystemBrightness {
+                UIScreen.main.brightness = CGFloat(settings.customBrightness)
+            }
             setupTTSCallbacks()
         }
         .onDisappear {
+            stopAutoPaging()
             UIApplication.shared.isIdleTimerDisabled = false
             saveReadingProgress()
         }
-        .task {
-            await initializeReader()
-        }
-        .onChange(of: currentPageIndex) { _, _ in
-            saveReadingProgress()
-        }
+        .task { await initializeReader() }
+        .onChange(of: currentPageIndex) { _, _ in saveReadingProgress() }
         .sheet(isPresented: $showChapterList) {
             ChapterListSheet(
                 book: book,
@@ -166,13 +188,26 @@ struct ReaderView: View {
             )
         }
         .sheet(isPresented: $showSettingsSheet) {
-            ReaderSettingsSheet {
-                applyPurifyAndPaginate()
-            }
+            ReaderSettingsSheet { applyPurifyAndPaginate() }
         }
         .sheet(isPresented: $showChangeSource) {
-            ChangeSourceSheet(book: book) {
-                Task { await initializeReader() }
+            ChangeSourceSheet(book: book) { Task { await initializeReader() } }
+        }
+        .sheet(isPresented: $showBookSearch) {
+            BookSearchSheet(book: book, chapters: chapters) { chapIndex in
+                showBookSearch = false
+                showHUD = false
+                Task { await loadChapter(at: chapIndex) }
+            }
+        }
+        .sheet(isPresented: $showReplaceRules, onDismiss: { applyPurifyAndPaginate() }) {
+            NavigationStack {
+                ReplaceRuleListView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("完成") { showReplaceRules = false }
+                        }
+                    }
             }
         }
         .alert("添加书签", isPresented: $showAddBookmarkAlert) {
@@ -184,11 +219,12 @@ struct ReaderView: View {
         }
     }
 
-    // MARK: - 阅读内容画布（滚动模式 / 分页仿真与平滑模式）
+    // MARK: - 阅读内容画布（4 种翻页模式）
 
     @ViewBuilder
     private func readerCanvas(theme: ReaderTheme, size: CGSize) -> some View {
-        if settings.pageTurnMode == .scroll {
+        switch settings.pageTurnMode {
+        case .scroll:
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text(currentChapter?.title ?? "")
@@ -202,23 +238,19 @@ struct ReaderView: View {
                         .lineSpacing(CGFloat(settings.lineSpacing))
 
                     HStack(spacing: 14) {
-                        Button {
-                            goPreviousChapter()
-                        } label: {
+                        Button { goPreviousChapter() } label: {
                             Label("上一章", systemImage: "chevron.left")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .liquidGlassCapsule()
+                                .liquidGlassCapsule(variant: .regular)
                         }
                         .disabled(currentChapterIndex <= 0)
 
-                        Button {
-                            goNextChapter()
-                        } label: {
+                        Button { goNextChapter() } label: {
                             Label("下一章", systemImage: "chevron.right")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .liquidGlassCapsule()
+                                .liquidGlassCapsule(variant: .regular)
                         }
                         .disabled(currentChapterIndex + 1 >= chapters.count)
                     }
@@ -230,7 +262,24 @@ struct ReaderView: View {
             .onTapGesture {
                 withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
             }
-        } else {
+
+        case .cover:
+            CoverPageTurnView(
+                pages: pages,
+                currentPageIndex: $currentPageIndex,
+                theme: theme,
+                horizontalMargin: CGFloat(settings.horizontalMargin),
+                bookName: book.name,
+                chapterProgressText: chapterProgressText,
+                onTapCenter: {
+                    if isAutoPaging { stopAutoPaging() }
+                    withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                },
+                onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
+                onReachNextChapter: { goNextChapter() }
+            )
+
+        case .slide, .curl:
             ReaderPageViewController(
                 pages: pages,
                 currentPageIndex: $currentPageIndex,
@@ -240,24 +289,22 @@ struct ReaderView: View {
                 bookName: book.name,
                 chapterProgressText: chapterProgressText,
                 onTapCenter: {
+                    if isAutoPaging { stopAutoPaging() }
                     withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
                 },
-                onReachPreviousChapter: {
-                    goPreviousChapter(jumpToLastPage: true)
-                },
-                onReachNextChapter: {
-                    goNextChapter()
-                }
+                onReachPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
+                onReachNextChapter: { goNextChapter() }
             )
-            .id(settings.pageTurnMode) // 切换仿真/平滑翻页时安全重建 UIPageViewController
+            .id(settings.pageTurnMode)
         }
     }
 
-    // MARK: - iOS 26/27 Liquid Glass 顶部悬浮 HUD
+    // MARK: - 功能层 Liquid Glass 顶部悬浮 HUD（Regular 变体）
 
     private var topGlassHUD: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
+                stopAutoPaging()
                 tts.stop()
                 saveReadingProgress()
                 dismiss()
@@ -265,12 +312,13 @@ struct ReaderView: View {
                 Image(systemName: "chevron.left")
                     .font(.headline)
                     .frame(width: 36, height: 36)
-                    .liquidGlassCapsule()
+                    .liquidGlassCapsule(variant: .regular)
             }
+            .accessibilityLabel("返回书架")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(book.name)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.subheadline.weight(.bold))
                     .lineLimit(1)
                 Text(currentChapter?.title ?? "加载中")
                     .font(.caption2)
@@ -280,31 +328,47 @@ struct ReaderView: View {
 
             Spacer()
 
+            Button {
+                showBookSearch = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .frame(width: 34, height: 34)
+                    .liquidGlassCapsule(variant: .regular)
+            }
+            .accessibilityLabel("全文搜索")
+
             if !book.isLocal {
-                Button {
-                    showChangeSource = true
-                } label: {
+                Button { showChangeSource = true } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.subheadline.weight(.semibold))
                         .frame(width: 34, height: 34)
-                        .liquidGlassCapsule()
+                        .liquidGlassCapsule(variant: .regular)
                 }
+                .accessibilityLabel("切换书源")
             }
 
-            Button {
-                showAddBookmarkAlert = true
-            } label: {
+            Button { showAddBookmarkAlert = true } label: {
                 Image(systemName: "bookmark.fill")
                     .font(.subheadline)
                     .frame(width: 34, height: 34)
-                    .liquidGlassCapsule()
+                    .liquidGlassCapsule(variant: .regular)
             }
+            .accessibilityLabel("添加书签")
 
             Menu {
+                Button {
+                    if isAutoPaging { stopAutoPaging() } else { startAutoPaging() }
+                } label: {
+                    Label(isAutoPaging ? "停止自动翻页" : "开启自动翻页", systemImage: isAutoPaging ? "pause.circle" : "play.circle")
+                }
                 Button {
                     Task { await loadChapter(at: currentChapterIndex, forceReload: true) }
                 } label: {
                     Label("重新加载本章", systemImage: "arrow.clockwise")
+                }
+                Button { showReplaceRules = true } label: {
+                    Label("管理替换净化规则", systemImage: "wand.and.stars")
                 }
                 Button {
                     book.useReplaceRule.toggle()
@@ -312,7 +376,7 @@ struct ReaderView: View {
                     applyPurifyAndPaginate()
                     showToast(book.useReplaceRule ? "已开启替换净化" : "已关闭替换净化")
                 } label: {
-                    Label(book.useReplaceRule ? "关闭本书替换净化" : "开启本书替换净化", systemImage: "wand.and.stars")
+                    Label(book.useReplaceRule ? "关闭本书替换净化" : "开启本书替换净化", systemImage: "checkmark.circle")
                 }
                 if !book.isLocal, let source = bookSource {
                     Button {
@@ -333,22 +397,22 @@ struct ReaderView: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .frame(width: 34, height: 34)
-                    .liquidGlassCapsule()
+                    .liquidGlassCapsule(variant: .regular)
             }
+            .accessibilityLabel("更多阅读操作")
         }
         .foregroundStyle(.primary)
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .liquidGlassCard(cornerRadius: 24, padding: 0)
+        .liquidGlassSurface(variant: .regular, cornerRadius: 26, padding: 0)
         .padding(.horizontal, 14)
         .padding(.top, 8)
     }
 
-    // MARK: - iOS 26/27 Liquid Glass 底部悬浮 HUD
+    // MARK: - 功能层 Liquid Glass 底部悬浮 HUD（Regular 变体）
 
     private var bottomGlassHUD: some View {
         VStack(spacing: 14) {
-            // 章节进度条
             HStack(spacing: 12) {
                 Button("上一章") { goPreviousChapter() }
                     .font(.caption.weight(.medium))
@@ -359,9 +423,7 @@ struct ReaderView: View {
                         get: { Double(currentChapterIndex) },
                         set: { newVal in
                             let idx = Int(newVal)
-                            if idx != currentChapterIndex {
-                                currentChapterIndex = idx
-                            }
+                            if idx != currentChapterIndex { currentChapterIndex = idx }
                         }
                     ),
                     in: 0...Double(max(chapters.count - 1, 1)),
@@ -377,17 +439,12 @@ struct ReaderView: View {
                     .disabled(currentChapterIndex + 1 >= chapters.count)
             }
 
-            // 4 个快捷控制入口
             HStack {
-                hudActionButton(icon: "list.bullet", label: "目录") {
-                    showChapterList = true
-                }
+                hudActionButton(icon: "list.bullet", label: "目录") { showChapterList = true }
                 hudActionButton(
                     icon: tts.isSpeaking ? "stop.circle.fill" : "headphones",
                     label: tts.isSpeaking ? "停止听书" : "听书"
-                ) {
-                    toggleTTS()
-                }
+                ) { toggleTTS() }
                 hudActionButton(
                     icon: settings.isNightTheme ? "sun.max.fill" : "moon.fill",
                     label: settings.isNightTheme ? "日间" : "夜间"
@@ -395,13 +452,11 @@ struct ReaderView: View {
                     settings.toggleNightMode()
                     repaginate()
                 }
-                hudActionButton(icon: "textformat.size", label: "设置") {
-                    showSettingsSheet = true
-                }
+                hudActionButton(icon: "textformat.size", label: "设置") { showSettingsSheet = true }
             }
         }
         .foregroundStyle(.primary)
-        .liquidGlassCard(cornerRadius: 26, padding: 16)
+        .liquidGlassSurface(variant: .regular, cornerRadius: 26, padding: 16)
         .padding(.horizontal, 14)
         .padding(.bottom, 10)
     }
@@ -424,26 +479,76 @@ struct ReaderView: View {
             Image(systemName: "waveform")
                 .foregroundStyle(Color.accentColor)
                 .symbolEffect(.variableColor.iterative, isActive: !tts.isPaused)
-            Text(tts.activeParagraphText.isEmpty ? "正在朗读…" : tts.activeParagraphText)
-                .font(.caption)
-                .lineLimit(1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(tts.activeParagraphText.isEmpty ? "正在朗读…" : tts.activeParagraphText)
+                    .font(.caption)
+                    .lineLimit(1)
+                if let timerLabel = tts.sleepTimerLabel {
+                    Text("定时关闭：\(timerLabel)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Spacer()
-            Button {
-                tts.togglePauseResume()
+
+            Menu {
+                Button("不定时") { tts.setSleepTimer(minutes: 0) }
+                Button("15 分钟后关闭") { tts.setSleepTimer(minutes: 15) }
+                Button("30 分钟后关闭") { tts.setSleepTimer(minutes: 30) }
+                Button("60 分钟后关闭") { tts.setSleepTimer(minutes: 60) }
             } label: {
+                Image(systemName: "timer")
+                    .font(.subheadline)
+            }
+            .accessibilityLabel("听书定时关闭")
+
+            Button { tts.togglePauseResume() } label: {
                 Image(systemName: tts.isPaused ? "play.fill" : "pause.fill")
                     .font(.subheadline)
             }
-            Button {
-                tts.stop()
-            } label: {
+            .accessibilityLabel(tts.isPaused ? "继续朗读" : "暂停朗读")
+
+            Button { tts.stop() } label: {
                 Image(systemName: "xmark")
                     .font(.caption.bold())
             }
+            .accessibilityLabel("停止听书")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .liquidGlassCard(cornerRadius: 20, padding: 0)
+        .liquidGlassSurface(variant: .regular, cornerRadius: 22, padding: 0)
+    }
+
+    // MARK: - 自动翻页逻辑
+
+    private func startAutoPaging() {
+        stopAutoPaging()
+        isAutoPaging = true
+        showHUD = false
+        autoPageTask = Task {
+            while !Task.isCancelled && isAutoPaging {
+                let ns = UInt64(max(2.0, settings.autoPageInterval) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ns)
+                guard !Task.isCancelled && isAutoPaging else { break }
+                await MainActor.run {
+                    if currentPageIndex + 1 < pages.count {
+                        currentPageIndex += 1
+                    } else if currentChapterIndex + 1 < chapters.count {
+                        goNextChapter()
+                    } else {
+                        stopAutoPaging()
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopAutoPaging() {
+        isAutoPaging = false
+        autoPageTask?.cancel()
+        autoPageTask = nil
     }
 
     // MARK: - 加载、预缓存与排版逻辑
@@ -544,10 +649,8 @@ struct ReaderView: View {
             book.lastCheckCount = 0
             try? modelContext.save()
 
-            // 自动预缓存下一章
             prefetchNextChapter(after: index)
 
-            // 若正在听书则自动朗读新章节
             if tts.isSpeaking {
                 tts.startSpeaking(text: currentPurifiedContent, bookTitle: book.name, chapterTitle: chapter.title)
             }
@@ -641,9 +744,7 @@ struct ReaderView: View {
 
     private func saveReadingProgress() {
         book.durChapterIndex = currentChapterIndex
-        if let ch = currentChapter {
-            book.durChapterTitle = ch.title
-        }
+        if let ch = currentChapter { book.durChapterTitle = ch.title }
         if pages.indices.contains(currentPageIndex) {
             book.durChapterPos = pages[currentPageIndex].charRange.location
         }
@@ -694,12 +795,8 @@ struct ReaderView: View {
                 Task { await loadChapter(at: currentChapterIndex + 1) }
             }
         }
-        tts.onNextChapterRequested = {
-            goNextChapter()
-        }
-        tts.onPreviousChapterRequested = {
-            goPreviousChapter()
-        }
+        tts.onNextChapterRequested = { goNextChapter() }
+        tts.onPreviousChapterRequested = { goPreviousChapter() }
     }
 
     private func showToast(_ msg: String) {
@@ -709,5 +806,89 @@ struct ReaderView: View {
                 if toastMessage == msg { toastMessage = nil }
             }
         }
+    }
+}
+
+/// 书内全文搜索弹窗（支持在已缓存章节与本地书籍全部章节中检索关键词并跳转）
+struct BookSearchSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let book: Book
+    let chapters: [BookChapter]
+    let onJumpToChapter: (Int) -> Void
+
+    struct Hit: Identifiable {
+        let id = UUID()
+        let chapterIndex: Int
+        let chapterTitle: String
+        let snippet: String
+    }
+
+    @State private var query: String = ""
+    @State private var hits: [Hit] = []
+    @State private var isSearching: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isSearching {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在全文检索…")
+                        Spacer()
+                    }
+                } else if hits.isEmpty && !query.isEmpty {
+                    ContentUnavailableView("未找到匹配内容", systemImage: "magnifyingglass", description: Text("在线书籍仅检索已缓存章节，本地书籍支持全文检索"))
+                } else {
+                    ForEach(hits) { hit in
+                        Button {
+                            onJumpToChapter(hit.chapterIndex)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(hit.chapterTitle)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(hit.snippet)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("全文搜索")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "输入正文关键词后按搜索")
+            .onSubmit(of: .search) { runSearch() }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+        }
+    }
+
+    private func runSearch() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearching = true
+        hits = []
+        var found: [Hit] = []
+        for ch in chapters {
+            let text: String?
+            if book.isLocal {
+                text = try? LocalBookImporter.loadLocalChapterContent(book: book, chapter: ch)
+            } else {
+                text = ch.cachedContent
+            }
+            guard let body = text, let range = body.range(of: q, options: .caseInsensitive) else { continue }
+            let start = body.index(range.lowerBound, offsetBy: -20, limitedBy: body.startIndex) ?? body.startIndex
+            let end = body.index(range.upperBound, offsetBy: 40, limitedBy: body.endIndex) ?? body.endIndex
+            let snippet = String(body[start..<end]).replacingOccurrences(of: "\n", with: " ")
+            found.append(Hit(chapterIndex: ch.index, chapterTitle: ch.title, snippet: "…\(snippet)…"))
+            if found.count >= 120 { break }
+        }
+        hits = found
+        isSearching = false
     }
 }

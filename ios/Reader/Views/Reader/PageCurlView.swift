@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// 原生 UIPageViewController 翻页桥接（同时支持仿真翻页 `.pageCurl` 与左右平滑 `.scroll`）
+/// 原生 UIPageViewController 翻页桥接（仿真 `.pageCurl` 与左右平滑 `.scroll`）
 struct ReaderPageViewController: UIViewControllerRepresentable {
     let pages: [ReaderPage]
     @Binding var currentPageIndex: Int
@@ -136,6 +136,144 @@ struct ReaderPageViewController: UIViewControllerRepresentable {
     }
 }
 
+/// 覆盖翻页原生视图（对齐安卓开源阅读「覆盖」翻页：平滑跟手拖拽 + 书页投影）
+struct CoverPageTurnView: View {
+    let pages: [ReaderPage]
+    @Binding var currentPageIndex: Int
+    let theme: ReaderTheme
+    let horizontalMargin: CGFloat
+    let bookName: String
+    let chapterProgressText: String
+
+    let onTapCenter: () -> Void
+    let onReachPreviousChapter: () -> Void
+    let onReachNextChapter: () -> Void
+
+    @State private var dragOffset: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = max(geo.size.width, 1)
+            ZStack {
+                // 底层下一页（左滑露出）
+                if dragOffset < 0, pages.indices.contains(currentPageIndex + 1) {
+                    pageBody(pages[currentPageIndex + 1])
+                }
+
+                // 当前页
+                if pages.indices.contains(currentPageIndex) {
+                    pageBody(pages[currentPageIndex])
+                        .offset(x: dragOffset < 0 ? dragOffset : 0)
+                        .shadow(color: .black.opacity(dragOffset < 0 ? 0.24 : 0), radius: 12, x: 4, y: 0)
+                }
+
+                // 顶层上一页（右滑覆盖滑入）
+                if dragOffset > 0, pages.indices.contains(currentPageIndex - 1) {
+                    pageBody(pages[currentPageIndex - 1])
+                        .offset(x: -width + dragOffset)
+                        .shadow(color: .black.opacity(0.24), radius: 12, x: 4, y: 0)
+                }
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        dragOffset = value.translation.width
+                    }
+                    .onEnded { value in
+                        let threshold = width * 0.22
+                        if value.translation.width < -threshold {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                dragOffset = -width
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                dragOffset = 0
+                                if currentPageIndex + 1 < pages.count {
+                                    currentPageIndex += 1
+                                } else {
+                                    onReachNextChapter()
+                                }
+                            }
+                        } else if value.translation.width > threshold {
+                            withAnimation(.easeOut(duration: 0.22)) {
+                                dragOffset = width
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                dragOffset = 0
+                                if currentPageIndex > 0 {
+                                    currentPageIndex -= 1
+                                } else {
+                                    onReachPreviousChapter()
+                                }
+                            }
+                        } else {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                dragOffset = 0
+                            }
+                        }
+                    }
+            )
+            .onTapGesture { location in
+                if location.x < width * 0.30 {
+                    if currentPageIndex > 0 { currentPageIndex -= 1 }
+                    else { onReachPreviousChapter() }
+                } else if location.x > width * 0.70 {
+                    if currentPageIndex + 1 < pages.count { currentPageIndex += 1 }
+                    else { onReachNextChapter() }
+                } else {
+                    onTapCenter()
+                }
+            }
+        }
+    }
+
+    private func pageBody(_ page: ReaderPage) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
+                .font(.caption)
+                .foregroundStyle(theme.secondaryTextColor.opacity(0.78))
+                .lineLimit(1)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+
+            AttributedTextLabel(attributedString: page.attributedText)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            HStack {
+                Text(chapterProgressText)
+                Spacer()
+                Text("\(page.pageIndex + 1) / \(page.totalPages)")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(theme.secondaryTextColor.opacity(0.78))
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+        }
+        .padding(.horizontal, horizontalMargin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.backgroundColor)
+    }
+}
+
+private struct AttributedTextLabel: UIViewRepresentable {
+    let attributedString: NSAttributedString
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.backgroundColor = .clear
+        tv.isEditable = false
+        tv.isSelectable = false
+        tv.isScrollEnabled = false
+        tv.textContainerInset = .zero
+        tv.textContainer.lineFragmentPadding = 0
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        uiView.attributedText = attributedString
+    }
+}
+
 /// 单页渲染控制器（顶部章节小标题 + 中部精准排版正文 + 底部页码与阅读进度）
 final class SinglePageContentViewController: UIViewController {
     let pageIndex: Int
@@ -175,7 +313,7 @@ final class SinglePageContentViewController: UIViewController {
 
         let headerLabel = UILabel()
         headerLabel.text = page.pageIndex == 0 ? bookName : page.chapterTitle
-        headerLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        headerLabel.font = .preferredFont(forTextStyle: .caption1)
         headerLabel.textColor = secondaryColor
         headerLabel.translatesAutoresizingMaskIntoConstraints = false
 

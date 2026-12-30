@@ -1,60 +1,110 @@
 import SwiftUI
 import SwiftData
 
-/// 发现与多源并发聚合搜书界面（对齐安卓开源阅读 发现 + 并发搜索）
+/// 发现、多源并发搜书与 RSS 订阅界面（严格遵循 HIG：原生 searchable + 功能层分段胶囊 + 中性内容卡片）
 struct DiscoverView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \BookSourceRecord.customOrder) private var sourceRecords: [BookSourceRecord]
+    @Query(sort: \RssSourceRecord.lastUpdateTime, order: .reverse) private var rssSources: [RssSourceRecord]
 
     @State private var settings = AppSettings.shared
+    @State private var activeMode: Int = 0 // 0: 搜书与发现, 1: RSS 订阅
     @State private var keyword: String = ""
+    @State private var exploreFilter: String = ""
+
     @State private var isSearching: Bool = false
     @State private var searchProgress: (done: Int, total: Int) = (0, 0)
     @State private var aggregatedResults: [AggregatedSearchBook] = []
     @State private var searchTask: Task<Void, Never>? = nil
 
+    @State private var selectedGroupForPicker: AggregatedSearchBook? = nil
     @State private var selectedSearchItem: SearchBookItem? = nil
     @State private var selectedExplore: (source: LegadoBookSource, kind: ExploreKind)? = nil
     @State private var expandedSourceUrls: Set<String> = []
+
+    // RSS 新增弹窗
+    @State private var showAddRssSheet: Bool = false
+    @State private var newRssName: String = ""
+    @State private var newRssUrl: String = ""
 
     private var enabledSources: [LegadoBookSource] {
         sourceRecords.filter(\.enabled).compactMap { $0.toLegadoSource() }
     }
 
     private var exploreSources: [LegadoBookSource] {
-        sourceRecords.filter { $0.enabled && $0.enabledExplore && $0.hasExplore }.compactMap { $0.toLegadoSource() }
+        let base = sourceRecords.filter { $0.enabled && $0.enabledExplore && $0.hasExplore }.compactMap { $0.toLegadoSource() }
+        let q = exploreFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return base }
+        return base.filter { $0.bookSourceName.localizedCaseInsensitiveContains(q) || ($0.bookSourceGroup ?? "").localizedCaseInsensitiveContains(q) }
     }
 
     var body: some View {
         ZStack {
-            LiquidAmbientBackground()
+            NeutralPageBackground()
 
             VStack(spacing: 0) {
-                searchBarView
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                Picker("发现模块", selection: $activeMode) {
+                    Text("搜书与发现").tag(0)
+                    Text("RSS 订阅 (\(rssSources.count))").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
 
-                if isSearching || !aggregatedResults.isEmpty {
-                    searchResultsView
+                if activeMode == 0 {
+                    bookDiscoverContent
                 } else {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 18) {
-                            if !settings.searchHistory.isEmpty {
-                                searchHistorySection
-                            }
-                            exploreDirectorySection
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                    }
+                    rssSubscriptionContent
                 }
             }
         }
         .navigationTitle("发现")
         .navigationBarTitleDisplayMode(.large)
+        .searchable(text: $keyword, prompt: activeMode == 0 ? "多源并发搜索书名或作者" : "筛选订阅源名称")
+        .onSubmit(of: .search) {
+            if activeMode == 0 { startSearch() }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if activeMode == 0 {
+                    HStack(spacing: 10) {
+                        if isSearching {
+                            Button("停止", role: .destructive) { cancelSearch() }
+                        }
+                        Menu {
+                            Toggle("精准搜索（仅匹配含关键词书名/作者）", isOn: $settings.exactSearchOnly)
+                            if !aggregatedResults.isEmpty {
+                                Button("清空当前搜索结果") {
+                                    cancelSearch()
+                                    aggregatedResults = []
+                                    keyword = ""
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                        }
+                    }
+                } else {
+                    Button {
+                        showAddRssSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("添加 RSS 订阅源")
+                }
+            }
+        }
         .sheet(item: $selectedSearchItem) { item in
             NavigationStack {
                 BookDetailView(book: item.toBook())
+            }
+        }
+        .sheet(item: $selectedGroupForPicker) { group in
+            SearchSourcePickerSheet(group: group) { chosen in
+                selectedGroupForPicker = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    selectedSearchItem = chosen
+                }
             }
         }
         .navigationDestination(isPresented: Binding(
@@ -65,53 +115,51 @@ struct DiscoverView: View {
                 ExploreFeedView(source: exp.source, kind: exp.kind)
             }
         }
-    }
-
-    // MARK: - Liquid Glass 悬浮搜索栏
-
-    private var searchBarView: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-
-            TextField("多源并发搜索书名或作者…", text: $keyword)
-                .submitLabel(.search)
-                .onSubmit { startSearch() }
-
-            if !keyword.isEmpty {
-                Button {
-                    cancelSearch()
-                    keyword = ""
-                    aggregatedResults = []
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
+        .alert("添加 RSS 订阅源", isPresented: $showAddRssSheet) {
+            TextField("订阅名称（如：少数派）", text: $newRssName)
+            TextField("RSS / Atom 链接 (https://...)", text: $newRssUrl)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("取消", role: .cancel) {
+                newRssName = ""
+                newRssUrl = ""
             }
-
-            if isSearching {
-                Button("停止") { cancelSearch() }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.red)
-            } else if !keyword.trimmingCharacters(in: .whitespaces).isEmpty {
-                Button("搜索") { startSearch() }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+            Button("添加") {
+                let url = newRssUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = newRssName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !url.isEmpty else { return }
+                modelContext.insert(RssSourceRecord(sourceUrl: url, sourceName: name.isEmpty ? url : name))
+                try? modelContext.save()
+                newRssName = ""
+                newRssUrl = ""
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .liquidGlassCard(cornerRadius: 20, padding: 0)
     }
 
-    // MARK: - 搜索历史
+    // MARK: - 搜书与书源发现
+
+    @ViewBuilder
+    private var bookDiscoverContent: some View {
+        if isSearching || !aggregatedResults.isEmpty {
+            searchResultsView
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if !settings.searchHistory.isEmpty {
+                        searchHistorySection
+                    }
+                    exploreDirectorySection
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+        }
+    }
 
     private var searchHistorySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("搜索历史")
-                    .font(.headline)
-                Spacer()
+                HIGSectionHeader(title: "搜索历史")
                 Button("清空") { settings.clearSearchHistory() }
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -127,8 +175,8 @@ struct DiscoverView: View {
                             Text(term)
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .liquidGlassCapsule()
+                                .padding(.vertical, 7)
+                                .liquidGlassCapsule(variant: .regular)
                         }
                         .buttonStyle(.plain)
                     }
@@ -137,33 +185,22 @@ struct DiscoverView: View {
         }
     }
 
-    // MARK: - 发现 / 书海目录
-
     private var exploreDirectorySection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("发现频道")
-                    .font(.headline)
-                Spacer()
-                Text("共 \(exploreSources.count) 个发现源")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            HIGSectionHeader(title: "发现频道", trailing: "共 \(exploreSources.count) 个发现源")
+
+            if exploreSources.count > 6 || !exploreFilter.isEmpty {
+                TextField("过滤发现书源名称…", text: $exploreFilter)
+                    .textFieldStyle(.roundedBorder)
             }
 
             if exploreSources.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "sparkles")
-                        .font(.title)
-                        .foregroundStyle(Color.accentColor)
-                    Text("暂无可用发现源")
-                        .font(.subheadline.weight(.semibold))
-                    Text("请先在「书源」页面导入 Legado 书源，带 exploreUrl 的书源会自动显示在此处。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .liquidGlassCard(cornerRadius: 22, padding: 24)
+                ContentUnavailableView(
+                    "暂无可用发现源",
+                    systemImage: "safari",
+                    description: Text("请先在「书源」导入 Legado 书源，带 exploreUrl 的书源会自动展示在此处。")
+                )
+                .contentSurfaceCard(cornerRadius: 20, padding: 16)
             } else {
                 ForEach(exploreSources) { src in
                     let isExpanded = expandedSourceUrls.contains(src.bookSourceUrl)
@@ -180,11 +217,11 @@ struct DiscoverView: View {
                         } label: {
                             HStack {
                                 Text(src.bookSourceName)
-                                    .font(.subheadline.weight(.semibold))
+                                    .font(.headline)
                                     .foregroundStyle(.primary)
                                 Spacer()
                                 Text("\(kinds.count) 项")
-                                    .font(.caption2)
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                                     .font(.caption)
@@ -194,7 +231,7 @@ struct DiscoverView: View {
                         .buttonStyle(.plain)
 
                         if isExpanded {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 86), spacing: 8)], spacing: 8) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 8)], spacing: 8) {
                                 ForEach(kinds) { kind in
                                     Button {
                                         if kind.url != nil {
@@ -206,9 +243,9 @@ struct DiscoverView: View {
                                             .foregroundStyle(kind.url == nil ? .secondary : .primary)
                                             .lineLimit(1)
                                             .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 7)
+                                            .padding(.vertical, 8)
                                             .padding(.horizontal, 8)
-                                            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(kind.url == nil)
@@ -216,13 +253,11 @@ struct DiscoverView: View {
                             }
                         }
                     }
-                    .liquidGlassCard(cornerRadius: 20, padding: 14)
+                    .contentSurfaceCard(cornerRadius: 20, padding: 14)
                 }
             }
         }
     }
-
-    // MARK: - 实时聚合搜索结果
 
     private var searchResultsView: some View {
         VStack(spacing: 0) {
@@ -235,14 +270,18 @@ struct DiscoverView: View {
                     Spacer()
                 }
                 .padding(.horizontal, 18)
-                .padding(.bottom, 8)
+                .padding(.vertical, 8)
             }
 
             ScrollView {
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: 10) {
                     ForEach(aggregatedResults) { group in
                         Button {
-                            selectedSearchItem = group.primary
+                            if group.sourceCount > 1 {
+                                selectedGroupForPicker = group
+                            } else {
+                                selectedSearchItem = group.primary
+                            }
                         } label: {
                             HStack(spacing: 14) {
                                 BookCoverView(
@@ -251,7 +290,7 @@ struct DiscoverView: View {
                                     author: group.primary.author,
                                     cornerRadius: 10
                                 )
-                                .frame(width: 60, height: 84)
+                                .frame(width: 58, height: 82)
 
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack {
@@ -261,11 +300,11 @@ struct DiscoverView: View {
                                             .lineLimit(1)
                                         Spacer()
                                         Text("\(group.sourceCount) 源")
-                                            .font(.caption2.bold())
+                                            .font(.caption2.bold().monospacedDigit())
                                             .foregroundStyle(.white)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
-                                            .background(Color.accentColor.gradient, in: Capsule())
+                                            .background(Color.accentColor, in: Capsule())
                                     }
 
                                     Text("\(group.primary.author) · \(group.primary.originName)")
@@ -288,13 +327,54 @@ struct DiscoverView: View {
                                     }
                                 }
                             }
-                            .liquidGlassCard(cornerRadius: 20, padding: 12)
+                            .contentSurfaceCard(cornerRadius: 20, padding: 12)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
+            }
+        }
+    }
+
+    // MARK: - RSS 订阅模块
+
+    private var rssSubscriptionContent: some View {
+        let filteredRss = rssSources.filter {
+            let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            return q.isEmpty || $0.sourceName.localizedCaseInsensitiveContains(q) || $0.sourceUrl.localizedCaseInsensitiveContains(q)
+        }
+        return Group {
+            if filteredRss.isEmpty {
+                ContentUnavailableView(
+                    "暂无 RSS 订阅源",
+                    systemImage: "dot.radiowaves.up.forward",
+                    description: Text("点击右上角 + 添加标准 RSS 2.0 / Atom 订阅链接。")
+                )
+            } else {
+                List {
+                    ForEach(filteredRss) { rss in
+                        NavigationLink {
+                            RssFeedListView(source: rss)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(rss.sourceName)
+                                    .font(.headline)
+                                Text(rss.sourceUrl)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets { modelContext.delete(filteredRss[idx]) }
+                        try? modelContext.save()
+                    }
+                }
+                .listStyle(.insetGrouped)
             }
         }
     }
@@ -308,6 +388,7 @@ struct DiscoverView: View {
         settings.addSearchHistory(q)
 
         let sources = enabledSources
+        let exact = settings.exactSearchOnly
         aggregatedResults = []
         isSearching = true
         searchProgress = (0, sources.count)
@@ -318,8 +399,12 @@ struct DiscoverView: View {
                 sources: sources,
                 maxConcurrent: 8,
                 onResult: { items in
+                    let filtered = exact ? items.filter {
+                        $0.name.localizedCaseInsensitiveContains(q) || $0.author.localizedCaseInsensitiveContains(q)
+                    } : items
+                    guard !filtered.isEmpty else { return }
                     Task { @MainActor in
-                        mergeSearchItems(items, query: q)
+                        mergeSearchItems(filtered, query: q)
                     }
                 },
                 onProgress: { done, total in
@@ -328,9 +413,7 @@ struct DiscoverView: View {
                     }
                 }
             )
-            await MainActor.run {
-                isSearching = false
-            }
+            await MainActor.run { isSearching = false }
         }
     }
 
@@ -367,6 +450,50 @@ struct DiscoverView: View {
     }
 }
 
+/// 聚合搜索多书源选择弹窗
+struct SearchSourcePickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let group: AggregatedSearchBook
+    let onSelect: (SearchBookItem) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List(group.sources) { item in
+                Button {
+                    onSelect(item)
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(item.originName)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(item.respondTimeMs)ms")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("\(item.name) · \(item.author)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let latest = item.latestChapterTitle, !latest.isEmpty {
+                            Text("最新：\(latest)")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .navigationTitle("选择书源（\(group.sourceCount) 个）")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+            }
+        }
+    }
+}
+
 /// 发现频道分页书籍列表页
 struct ExploreFeedView: View {
     let source: LegadoBookSource
@@ -380,9 +507,9 @@ struct ExploreFeedView: View {
 
     var body: some View {
         ZStack {
-            LiquidAmbientBackground()
+            NeutralPageBackground()
             ScrollView {
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: 10) {
                     ForEach(items) { item in
                         Button {
                             selectedItem = item
@@ -399,7 +526,7 @@ struct ExploreFeedView: View {
                                 }
                                 Spacer()
                             }
-                            .liquidGlassCard(cornerRadius: 18, padding: 12)
+                            .contentSurfaceCard(cornerRadius: 18, padding: 12)
                         }
                         .buttonStyle(.plain)
                     }
@@ -413,10 +540,10 @@ struct ExploreFeedView: View {
                             page += 1
                             Task { await loadPage() }
                         }
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
                         .padding(.vertical, 10)
-                        .padding(.horizontal, 20)
-                        .liquidGlassCapsule()
+                        .padding(.horizontal, 22)
+                        .liquidGlassCapsule(variant: .regular)
                     }
                 }
                 .padding(16)
@@ -443,6 +570,104 @@ struct ExploreFeedView: View {
             if items.isEmpty { errorMsg = "该频道暂无解析结果" }
         } catch {
             errorMsg = "加载失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// RSS 订阅文章列表与阅读页
+struct RssFeedListView: View {
+    let source: RssSourceRecord
+    @State private var articles: [RssArticleItem] = []
+    @State private var isLoading: Bool = false
+    @State private var errorMsg: String? = nil
+
+    var body: some View {
+        List {
+            if isLoading && articles.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView("正在拉取订阅…")
+                    Spacer()
+                }
+            } else if let errorMsg, articles.isEmpty {
+                Text(errorMsg).foregroundStyle(.secondary)
+            } else {
+                ForEach(articles) { art in
+                    NavigationLink {
+                        RssArticleDetailView(article: art)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(art.title)
+                                .font(.headline)
+                                .lineLimit(2)
+                            if !art.summary.isEmpty {
+                                Text(art.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            if !art.pubDate.isEmpty {
+                                Text(art.pubDate)
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(source.sourceName)
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable { await loadFeed() }
+        .task { await loadFeed() }
+    }
+
+    private func loadFeed() async {
+        isLoading = true
+        errorMsg = nil
+        defer { isLoading = false }
+        do {
+            articles = try await RssFeedParser.fetchArticles(from: source.sourceUrl, sourceName: source.sourceName)
+            if articles.isEmpty { errorMsg = "未解析到文章条目" }
+        } catch {
+            errorMsg = "拉取失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct RssArticleDetailView: View {
+    let article: RssArticleItem
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(article.title)
+                    .font(.title2.weight(.bold))
+                if !article.pubDate.isEmpty {
+                    Text("\(article.sourceName) · \(article.pubDate)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Divider()
+                Text(article.summary.isEmpty ? "该条目仅提供外链，请点击右上角在浏览器中打开全文。" : article.summary)
+                    .font(.body)
+                    .lineSpacing(6)
+            }
+            .padding(20)
+        }
+        .navigationTitle("订阅阅读")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let url = URL(string: article.link), !article.link.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Link(destination: url) {
+                        Image(systemName: "safari")
+                    }
+                    .accessibilityLabel("在 Safari 中打开原文")
+                }
+            }
         }
     }
 }

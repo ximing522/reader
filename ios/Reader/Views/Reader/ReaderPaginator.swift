@@ -14,7 +14,9 @@ struct ReaderPageChromeConfig: Sendable, Equatable {
     let showHeaderFooterDivider: Bool
     let headerFooterFontSize: CGFloat
     let tapZoneMode: Int
+}
 
+extension ReaderPageChromeConfig {
     @MainActor
     init(from settings: AppSettings) {
         self.marginLeft = CGFloat(settings.marginLeft)
@@ -52,7 +54,9 @@ struct ReaderTypographySnapshot: Sendable, Hashable {
     let showHeader: Bool
     let showFooter: Bool
     let textHex: String
+}
 
+extension ReaderTypographySnapshot {
     @MainActor
     init(from settings: AppSettings, resolvedTheme: ReaderTheme? = nil) {
         self.fontFamilyRaw = settings.fontFamily.rawValue

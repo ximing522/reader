@@ -198,21 +198,21 @@ final class AppSettings {
         self.bookshelfSort = BookshelfSortOrder(rawValue: defaults.string(forKey: "bookshelfSort") ?? BookshelfSortOrder.lastRead.rawValue) ?? .lastRead
         self.autoRefreshBookshelf = defaults.object(forKey: "autoRefreshBookshelf") as? Bool ?? false
 
-        // Apple Books 经典纸质阅读默认参数
+        // Apple Books 原生默认排版参数（原色白纸底 + 系统字体 + 适中字号/行距/边距）
         let storedFontSize = defaults.double(forKey: "reader_fontSize")
-        self.fontSize = storedFontSize > 0 ? storedFontSize : 19.0
+        self.fontSize = storedFontSize > 0 ? storedFontSize : 18.0
         self.fontWeightLevel = defaults.integer(forKey: "reader_fontWeightLevel")
         let storedLineSpacing = defaults.object(forKey: "reader_lineSpacing") as? Double
-        self.lineSpacing = storedLineSpacing ?? 11.0
+        self.lineSpacing = storedLineSpacing ?? 8.0
         let storedLetterSpacing = defaults.object(forKey: "reader_letterSpacing") as? Double
-        self.letterSpacing = storedLetterSpacing ?? 0.2
+        self.letterSpacing = storedLetterSpacing ?? 0.0
         let storedParaSpacing = defaults.object(forKey: "reader_paragraphSpacing") as? Double
-        self.paragraphSpacing = storedParaSpacing ?? 14.0
+        self.paragraphSpacing = storedParaSpacing ?? 12.0
 
         let legacyH = defaults.double(forKey: "reader_horizontalMargin")
         let legacyV = defaults.double(forKey: "reader_verticalMargin")
-        let defaultH = legacyH > 0 ? legacyH : 24.0
-        let defaultV = legacyV > 0 ? legacyV : 18.0
+        let defaultH = legacyH > 0 ? legacyH : 20.0
+        let defaultV = legacyV > 0 ? legacyV : 16.0
         self.marginLeft = (defaults.object(forKey: "reader_marginLeft") as? Double) ?? defaultH
         self.marginRight = (defaults.object(forKey: "reader_marginRight") as? Double) ?? defaultH
         self.marginTop = (defaults.object(forKey: "reader_marginTop") as? Double) ?? defaultV
@@ -220,11 +220,11 @@ final class AppSettings {
 
         self.fontFamily = ReaderFontFamily(rawValue: defaults.string(forKey: "reader_fontFamily") ?? ReaderFontFamily.system.rawValue) ?? .system
         self.pageTurnMode = PageTurnMode(rawValue: defaults.string(forKey: "reader_pageTurnMode") ?? PageTurnMode.curl.rawValue) ?? .curl
-        self.themeId = defaults.string(forKey: "reader_themeId") ?? "paper"
+        self.themeId = defaults.string(forKey: "reader_themeId") ?? "original"
         self.followSystemAppearance = defaults.object(forKey: "reader_followSystemAppearance") as? Bool ?? true
         self.useCustomColors = defaults.bool(forKey: "reader_useCustomColors")
-        self.customBgHex = defaults.string(forKey: "reader_customBgHex") ?? "#FAF7F0"
-        self.customTextHex = defaults.string(forKey: "reader_customTextHex") ?? "#24211D"
+        self.customBgHex = defaults.string(forKey: "reader_customBgHex") ?? "#FFFFFF"
+        self.customTextHex = defaults.string(forKey: "reader_customTextHex") ?? "#1D1D1F"
         self.keepScreenAwake = defaults.object(forKey: "reader_keepScreenAwake") as? Bool ?? true
 
         if let storedIndentCount = defaults.object(forKey: "reader_paragraphIndentCount") as? Int {
@@ -300,13 +300,13 @@ final class AppSettings {
         return ReaderTheme.byId(themeId)
     }
 
-    /// 结合系统明暗外观解析实际阅读主题（支持 Apple Books 风格自动日夜切换）
+    /// 结合系统明暗外观解析实际阅读主题（Apple Books 默认：浅色原色白，深色深夜墨）
     func resolvedTheme(for colorScheme: ColorScheme) -> ReaderTheme {
         if followSystemAppearance && !useCustomColors {
             if colorScheme == .dark {
                 return activeTheme.isDark ? activeTheme : ReaderTheme.byId("night")
             } else {
-                return activeTheme.isDark ? ReaderTheme.byId("paper") : activeTheme
+                return activeTheme.isDark ? ReaderTheme.byId("original") : activeTheme
             }
         }
         return activeTheme
@@ -320,7 +320,7 @@ final class AppSettings {
         followSystemAppearance = false
         useCustomColors = false
         if isNightTheme {
-            themeId = "paper"
+            themeId = "original"
         } else {
             themeId = "night"
         }
@@ -329,14 +329,14 @@ final class AppSettings {
     func resetTypographyDefaults() {
         fontFamily = .system
         fontWeightLevel = 0
-        fontSize = 19.0
-        lineSpacing = 11.0
-        letterSpacing = 0.2
-        paragraphSpacing = 14.0
-        marginLeft = 24.0
-        marginRight = 24.0
-        marginTop = 18.0
-        marginBottom = 18.0
+        fontSize = 18.0
+        lineSpacing = 8.0
+        letterSpacing = 0.0
+        paragraphSpacing = 12.0
+        marginLeft = 20.0
+        marginRight = 20.0
+        marginTop = 16.0
+        marginBottom = 16.0
         paragraphIndentCount = 2
         textJustified = true
         titleAlignment = 0
@@ -353,7 +353,7 @@ final class AppSettings {
         lockHorizontalMargins = true
         followSystemAppearance = true
         useCustomColors = false
-        themeId = "paper"
+        themeId = "original"
         chineseConvertMode = 0
     }
 
@@ -433,13 +433,13 @@ final class AppSettings {
     private static func defaultStylePresets() -> [SavedReaderStylePreset] {
         [
             SavedReaderStylePreset(
-                id: 0, name: "苹果暖纸",
+                id: 0, name: "Apple Books",
                 fontFamilyRaw: ReaderFontFamily.system.rawValue, fontWeightLevel: 0,
-                fontSize: 19, lineSpacing: 11, letterSpacing: 0.2, paragraphSpacing: 14,
-                marginLeft: 24, marginRight: 24, marginTop: 18, marginBottom: 18,
+                fontSize: 18, lineSpacing: 8, letterSpacing: 0.0, paragraphSpacing: 12,
+                marginLeft: 20, marginRight: 20, marginTop: 16, marginBottom: 16,
                 paragraphIndentCount: 2, textJustified: true,
                 titleAlignment: 0, titleSizeDelta: 5, titleTopSpacing: 8, titleBottomSpacing: 18,
-                themeId: "paper", useCustomColors: false, customBgHex: "#FAF7F0", customTextHex: "#24211D",
+                themeId: "original", useCustomColors: false, customBgHex: "#FFFFFF", customTextHex: "#1D1D1F",
                 followSystemAppearance: true, showHeader: true, showFooter: true,
                 showFooterTime: false, showFooterBattery: false, showHeaderFooterDivider: false
             ),

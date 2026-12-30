@@ -24,22 +24,23 @@ on:
       runner:
         description: "Primary macOS runner label (auto-falls back only on runner queue timeout)"
         required: false
-        default: "macos-26-intel"
+        default: "macos-15-intel"
         type: choice
         options:
-          - macos-26-intel
           - macos-15-intel
+          - macos-26-intel
           - macos-15
           - macos-26
 
 concurrency:
   group: build-ios-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build-primary:
-    name: Build Unsigned iOS IPA (Primary)
-    runs-on: ${{ github.event.inputs.runner || 'macos-26-intel' }}
+    name: Build & Test iOS IPA (Primary macos-15-intel)
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 40
     outputs:
       started: ${{ steps.mark-started.outputs.started }}
     steps:
@@ -56,13 +57,14 @@ jobs:
           version: ${{ github.event.inputs.version || '1.0.0' }}
           build-number: ${{ github.run_number }}
 
-  # Only runs if build-primary timed out waiting for a GitHub-hosted runner (steps never started).
-  # If build-primary actually compiled and failed with a Swift/Xcode error, this fallback is skipped.
-  build-fallback-intel:
-    name: Build Unsigned iOS IPA (Fallback macos-15-intel)
+  # Auto-fallback ONLY if primary timed out in runner queue (steps never started).
+  # If primary actually compiled/tested and failed, fallback is skipped immediately.
+  build-fallback-26-intel:
+    name: Build & Test iOS IPA (Fallback macos-26-intel)
     needs: [build-primary]
-    if: ${{ failure() && needs.build-primary.outputs.started != 'true' && (github.event.inputs.runner || 'macos-26-intel') != 'macos-15-intel' }}
-    runs-on: macos-15-intel
+    if: ${{ failure() && needs.build-primary.outputs.started != 'true' && (github.event.inputs.runner || 'macos-15-intel') != 'macos-26-intel' }}
+    runs-on: macos-26-intel
+    timeout-minutes: 40
     outputs:
       started: ${{ steps.mark-started.outputs.started }}
     steps:
@@ -79,19 +81,20 @@ jobs:
           version: ${{ github.event.inputs.version || '1.0.0' }}
           build-number: ${{ github.run_number }}
 
-  # Second-level fallback only if both primary and macos-15-intel failed to acquire a runner.
+  # Second-level fallback ONLY if both Intel pools timed out without starting.
   build-fallback-arm:
-    name: Build Unsigned iOS IPA (Fallback macos-15)
-    needs: [build-primary, build-fallback-intel]
+    name: Build & Test iOS IPA (Fallback macos-15)
+    needs: [build-primary, build-fallback-26-intel]
     if: >-
       ${{
         always()
         && needs.build-primary.result == 'failure'
         && needs.build-primary.outputs.started != 'true'
-        && (needs.build-fallback-intel.result == 'skipped' || (needs.build-fallback-intel.result == 'failure' && needs.build-fallback-intel.outputs.started != 'true'))
-        && (github.event.inputs.runner || 'macos-26-intel') != 'macos-15'
+        && (needs.build-fallback-26-intel.result == 'skipped' || (needs.build-fallback-26-intel.result == 'failure' && needs.build-fallback-26-intel.outputs.started != 'true'))
+        && (github.event.inputs.runner || 'macos-15-intel') != 'macos-15'
       }}
     runs-on: macos-15
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

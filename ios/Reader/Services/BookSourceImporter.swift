@@ -39,6 +39,153 @@ struct BookSourceImportReport: Sendable {
     var skippedMalformedCount: Int
 }
 
+/// 零重序列化流式 JSON 对象分片器：
+/// 直接在 UTF-8 原始字节流上切分顶层数组 `[ {...}, {...} ]` 或单个对象 `{...}` 的精确字节区间，
+/// 避免将数千条书源一次性反序列化成庞大的 Objective-C `[[String: Any]]` 对象图，也无需逐条重序列化 `rawJSON`，内存峰值降低一个数量级。
+enum StreamingJSONArraySplitter {
+    static func splitTopLevelObjectRanges(in data: Data) throws -> [Range<Data.Index>] {
+        let bytes = data
+        var idx = bytes.startIndex
+
+        // 跳过 UTF-8 BOM
+        if bytes.count >= 3,
+           bytes[idx] == 0xEF,
+           bytes[bytes.index(idx, offsetBy: 1)] == 0xBB,
+           bytes[bytes.index(idx, offsetBy: 2)] == 0xBF {
+            idx = bytes.index(idx, offsetBy: 3)
+        }
+
+        func skipWhitespace(_ i: inout Data.Index) {
+            while i < bytes.endIndex {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    i = bytes.index(after: i)
+                } else {
+                    break
+                }
+            }
+        }
+
+        skipWhitespace(&idx)
+        guard idx < bytes.endIndex else {
+            throw NSError(domain: "BookSourceImport", code: 400, userInfo: [NSLocalizedDescriptionKey: "书源 JSON 内容为空"])
+        }
+
+        let firstByte = bytes[idx]
+        if firstByte == 0x7B { // '{' 单个书源对象
+            var end = bytes.endIndex
+            while end > idx {
+                let prev = bytes.index(before: end)
+                let b = bytes[prev]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            guard end > idx, bytes[bytes.index(before: end)] == 0x7D else {
+                throw NSError(domain: "BookSourceImport", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的单条书源 JSON 对象"])
+            }
+            return [idx..<end]
+        }
+
+        guard firstByte == 0x5B else { // '['
+            throw NSError(domain: "BookSourceImport", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Legado 书源 JSON 格式（需为 JSON 数组或对象）"])
+        }
+
+        idx = bytes.index(after: idx)
+        var ranges: [Range<Data.Index>] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var objectStart: Data.Index? = nil
+
+        while idx < bytes.endIndex {
+            let b = bytes[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if b == 0x5C { // '\'
+                    escaped = true
+                } else if b == 0x22 { // '"'
+                    inString = false
+                }
+            } else {
+                if b == 0x22 { // '"'
+                    inString = true
+                } else if b == 0x7B { // '{'
+                    if depth == 0 {
+                        objectStart = idx
+                    }
+                    depth += 1
+                } else if b == 0x7D { // '}'
+                    depth -= 1
+                    if depth == 0, let start = objectStart {
+                        let end = bytes.index(after: idx)
+                        ranges.append(start..<end)
+                        objectStart = nil
+                    } else if depth < 0 {
+                        throw NSError(domain: "BookSourceImport", code: 400, userInfo: [NSLocalizedDescriptionKey: "书源 JSON 括号不匹配"])
+                    }
+                } else if b == 0x5D && depth == 0 { // 顶层 ']'
+                    break
+                }
+            }
+            idx = bytes.index(after: idx)
+        }
+
+        return ranges
+    }
+}
+
+/// 轻量级书源导入元数据解码结构（仅提取列表/入库索引字段，跳过其余规则字典解析）
+private struct BookSourceImportMetadata: Decodable {
+    let bookSourceUrl: String?
+    let bookSourceName: String?
+    let bookSourceGroup: String?
+    let bookSourceType: FlexibleInt?
+    let enabled: FlexibleBool?
+    let enabledExplore: FlexibleBool?
+    let customOrder: FlexibleInt?
+    let weight: FlexibleInt?
+    let respondTime: FlexibleInt64?
+    let searchUrl: String?
+    let exploreUrl: String?
+}
+
+private struct FlexibleInt: Decodable {
+    let value: Int
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int.self) { value = i }
+        else if let d = try? c.decode(Double.self) { value = Int(d) }
+        else if let s = try? c.decode(String.self), let i = Int(s) { value = i }
+        else { value = 0 }
+    }
+}
+
+private struct FlexibleInt64: Decodable {
+    let value: Int64
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let i = try? c.decode(Int64.self) { value = i }
+        else if let d = try? c.decode(Double.self) { value = Int64(d) }
+        else if let s = try? c.decode(String.self), let i = Int64(s) { value = i }
+        else { value = 180000 }
+    }
+}
+
+private struct FlexibleBool: Decodable {
+    let value: Bool
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let b = try? c.decode(Bool.self) { value = b }
+        else if let i = try? c.decode(Int.self) { value = i != 0 }
+        else if let s = try? c.decode(String.self) { value = s.lowercased() == "true" || s == "1" }
+        else { value = true }
+    }
+}
+
 /// 共享 Actor 注册表：确保全 App 所有页面共用同一个 BookSourceStoreActor 实例，
 /// 让内存摘要索引缓存真正跨页面、跨翻页、跨搜索命中，且增删改实时同步失效。
 private final class BookSourceActorRegistry: @unchecked Sendable {
@@ -59,8 +206,8 @@ private final class BookSourceActorRegistry: @unchecked Sendable {
     }
 }
 
-/// 后台 SwiftData @ModelActor：将大批量 Legado 书源 JSON 解析、分批入库、筛选与导出全部放在后台线程执行，
-/// 使用 propertiesToFetch 跳过大体积 rawJSON 字段，并维护轻量内存摘要索引，保证 5000+ 书源下导入后即刻丝滑滚动与毫秒级搜索。
+/// 后台 SwiftData @ModelActor：流式分片解析 + 只拉 URL 建索引 + 零重序列化 rawJSON + 节流进度回调，
+/// 保证 5000+ 书源低内存峰值导入，导入完成即刻丝滑滚动与毫秒级检索。
 @ModelActor
 actor BookSourceStoreActor {
     static func shared(for container: ModelContainer) -> BookSourceStoreActor {
@@ -93,7 +240,6 @@ actor BookSourceStoreActor {
             }
         }
 
-        // 有效启用源置顶，禁用源次之，失效源自动沉底，不拖住日常浏览与列表顶部
         let sorted = summariesInput.sorted { lhs, rhs in
             if lhs.displayPriority != rhs.displayPriority {
                 return lhs.displayPriority < rhs.displayPriority
@@ -126,7 +272,6 @@ actor BookSourceStoreActor {
         var descriptor = FetchDescriptor<BookSourceRecord>(
             sortBy: [SortDescriptor(\.customOrder), SortDescriptor(\.bookSourceName)]
         )
-        // 关键性能优化：仅拉取摘要列，彻底跳过数 MB 级 rawJSON 大字段的 SQLite 读取与反序列化
         descriptor.propertiesToFetch = [
             \.bookSourceUrl,
             \.bookSourceName,
@@ -163,77 +308,71 @@ actor BookSourceStoreActor {
         return report.importedCount
     }
 
-    /// 后台异步分批导入书源（支持单对象或数千条书源数组）：
-    /// - 全程后台执行，每 50 条主动让出调度时间片避免抢占主线程流畅度
-    /// - 每 200 条提交一次事务并实时回报进度
-    /// - 自动跳过格式残缺 URL，自动隔离无搜索/无发现或已标记失效的源（自动禁用并归入“失效”分组）
-    /// - 导入收尾直接预热内存索引缓存，导入完成 0ms 即可滚动搜索，无需再扫库
+    /// 流式分片后台异步导入书源：
+    /// 1. 原始 UTF-8 字节流切分对象区间，直接复用原始切片作为 rawJSON（零重序列化、极低内存峰值）
+    /// 2. 仅拉取已有书源的 `bookSourceUrl` 字段建 Set 索引（绝不把旧 rawJSON 全部加载进内存）
+    /// 3. 每 200 条提交一次事务，进度回调按 120ms 节流避免主线程刷新风暴
+    /// 4. 导入完毕直接预热轻量摘要索引，立即可滚动可搜索
     func importSourcesDetailed(
         from data: Data,
         onProgress: @Sendable @escaping (Int, Int) -> Void
     ) async throws -> BookSourceImportReport {
         invalidateCache()
 
-        // 1. 使用 JSONSerialization 直接拆分原始条目，避免 Codable 二次编码 rawJSON 带来 10 倍 CPU 开销
-        let rawObj = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        let rawItems: [[String: Any]]
-        if let arr = rawObj as? [[String: Any]] {
-            rawItems = arr
-        } else if let dict = rawObj as? [String: Any] {
-            rawItems = [dict]
-        } else {
-            throw NSError(domain: "BookSourceImport", code: 400, userInfo: [NSLocalizedDescriptionKey: "无效的 Legado 书源 JSON 格式"])
-        }
-
-        let total = rawItems.count
+        let objectRanges = try StreamingJSONArraySplitter.splitTopLevelObjectRanges(in: data)
+        let total = objectRanges.count
         guard total > 0 else {
             return BookSourceImportReport(importedCount: 0, autoIsolatedCount: 0, skippedMalformedCount: 0)
         }
         onProgress(0, total)
 
-        // 2. 在后台上下文构建已有书源 URL 索引
-        let existingRecords = (try? modelContext.fetch(FetchDescriptor<BookSourceRecord>())) ?? []
-        var existingMap: [String: BookSourceRecord] = [:]
-        existingMap.reserveCapacity(existingRecords.count + total)
-        for rec in existingRecords {
-            existingMap[rec.bookSourceUrl] = rec
+        // 仅拉取 URL 索引列，跳过数 MB 的 rawJSON 字段
+        var urlOnlyDescriptor = FetchDescriptor<BookSourceRecord>()
+        urlOnlyDescriptor.propertiesToFetch = [\.bookSourceUrl]
+        let existingUrlRows = (try? modelContext.fetch(urlOnlyDescriptor)) ?? []
+        var existingUrlSet = Set<String>(minimumCapacity: existingUrlRows.count + total)
+        for row in existingUrlRows {
+            existingUrlSet.insert(row.bookSourceUrl)
         }
 
-        // 3. 分批解析并入库（每 200 条保存一次，每 50 条协作让出线程时间片）
+        let decoder = JSONDecoder()
         let batchSize = 200
         var importedCount = 0
         var autoIsolatedCount = 0
         var skippedMalformedCount = 0
+        var pendingBatch = 0
+        var lastProgressEmit = Date.distantPast
 
-        for (idx, item) in rawItems.enumerated() {
+        for (idx, range) in objectRanges.enumerated() {
             if idx % 50 == 0 {
                 await Task.yield()
             }
 
-            let url = (item["bookSourceUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard Self.isValidSourceURL(url) else {
+            let slice = data.subdata(in: range)
+            guard let meta = try? decoder.decode(BookSourceImportMetadata.self, from: slice) else {
                 skippedMalformedCount += 1
-                if idx == total - 1 {
-                    try modelContext.save()
-                    onProgress(idx + 1, total)
-                }
                 continue
             }
 
-            let name = (item["bookSourceName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let safeName = (name?.isEmpty == false) ? name! : "未命名书源"
-            var group = (item["bookSourceGroup"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let type = Self.parseInt(item["bookSourceType"], default: 0)
-            var enabled = Self.parseBool(item["enabled"], default: true)
-            let enabledExplore = Self.parseBool(item["enabledExplore"], default: true)
-            let customOrder = Self.parseInt(item["customOrder"], default: 0)
-            let weight = Self.parseInt(item["weight"], default: 0)
-            let respondTime = Self.parseInt64(item["respondTime"], default: 180000)
-            let searchUrl = (item["searchUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let exploreUrl = (item["exploreUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let url = (meta.bookSourceUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.isValidSourceURL(url) else {
+                skippedMalformedCount += 1
+                continue
+            }
+
+            let trimmedName = (meta.bookSourceName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeName = trimmedName.isEmpty ? "未命名书源" : trimmedName
+            var group = (meta.bookSourceGroup ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let type = meta.bookSourceType?.value ?? 0
+            var enabled = meta.enabled?.value ?? true
+            let enabledExplore = meta.enabledExplore?.value ?? true
+            let customOrder = meta.customOrder?.value ?? 0
+            let weight = meta.weight?.value ?? 0
+            let respondTime = meta.respondTime?.value ?? 180000
+            let searchUrl = (meta.searchUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let exploreUrl = (meta.exploreUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let hasExplore = !exploreUrl.isEmpty
 
-            // 自动识别并隔离明显失效/不可用的书源（无搜索也无发现，或自带“失效/无效”分组），防止拖慢列表与搜索
             let alreadyMarkedInvalid = group.contains("失效") || group.contains("无效")
             let hasNoUsableEntry = searchUrl.isEmpty && exploreUrl.isEmpty
             if alreadyMarkedInvalid || hasNoUsableEntry {
@@ -244,26 +383,26 @@ actor BookSourceStoreActor {
                 autoIsolatedCount += 1
             }
 
-            let rawJSON: String
-            if let itemData = try? JSONSerialization.data(withJSONObject: item, options: []),
-               let jsonStr = String(data: itemData, encoding: .utf8) {
-                rawJSON = jsonStr
-            } else {
-                rawJSON = "{}"
-            }
+            // 直接复用原始 JSON 字节切片作为 rawJSON（零重序列化开销）
+            let rawJSON = String(data: slice, encoding: .utf8) ?? "{}"
 
-            if let existing = existingMap[url] {
-                existing.bookSourceName = safeName
-                existing.bookSourceGroup = group
-                existing.bookSourceType = type
-                existing.enabled = enabled
-                existing.enabledExplore = enabledExplore
-                existing.customOrder = customOrder
-                existing.weight = weight
-                existing.respondTime = respondTime
-                existing.lastUpdateTime = Date()
-                existing.hasExplore = hasExplore
-                existing.rawJSON = rawJSON
+            if existingUrlSet.contains(url) {
+                let targetDesc = FetchDescriptor<BookSourceRecord>(
+                    predicate: #Predicate<BookSourceRecord> { $0.bookSourceUrl == url }
+                )
+                if let existing = try? modelContext.fetch(targetDesc).first {
+                    existing.bookSourceName = safeName
+                    existing.bookSourceGroup = group
+                    existing.bookSourceType = type
+                    existing.enabled = enabled
+                    existing.enabledExplore = enabledExplore
+                    existing.customOrder = customOrder
+                    existing.weight = weight
+                    existing.respondTime = respondTime
+                    existing.lastUpdateTime = Date()
+                    existing.hasExplore = hasExplore
+                    existing.rawJSON = rawJSON
+                }
             } else {
                 let record = BookSourceRecord(
                     bookSourceUrl: url,
@@ -279,33 +418,33 @@ actor BookSourceStoreActor {
                     rawJSON: rawJSON
                 )
                 modelContext.insert(record)
-                existingMap[url] = record
+                existingUrlSet.insert(url)
             }
 
             importedCount += 1
+            pendingBatch += 1
 
-            if importedCount % batchSize == 0 || idx == total - 1 {
+            if pendingBatch >= batchSize || idx == total - 1 {
                 try modelContext.save()
+                pendingBatch = 0
+            }
+
+            let now = Date()
+            if idx == total - 1 || now.timeIntervalSince(lastProgressEmit) >= 0.12 {
+                lastProgressEmit = now
                 onProgress(idx + 1, total)
             }
         }
 
-        // 4. 直接基于内存中的记录预热轻量摘要索引，导入后立即可滚动与搜索，无需二次扫 SQLite
-        var summaries: [BookSourceSummary] = []
-        summaries.reserveCapacity(existingMap.count)
-        for rec in existingMap.values {
-            summaries.append(BookSourceSummary(
-                bookSourceUrl: rec.bookSourceUrl,
-                bookSourceName: rec.bookSourceName,
-                bookSourceGroup: rec.bookSourceGroup,
-                enabled: rec.enabled,
-                enabledExplore: rec.enabledExplore,
-                hasExplore: rec.hasExplore,
-                customOrder: rec.customOrder
-            ))
+        if pendingBatch > 0 {
+            try modelContext.save()
         }
-        _ = buildCache(from: summaries)
+        onProgress(total, total)
 
+        // 仅用轻量摘要列刷新缓存（跳过 rawJSON），导入结束即刻零卡顿渲染
+        _ = ensureCacheLoaded()
+
+        AppLogger.sourceImport.info("书源流式导入完成: 成功 \(importedCount), 隔离失效 \(autoIsolatedCount), 跳过非法 \(skippedMalformedCount)")
         return BookSourceImportReport(
             importedCount: importedCount,
             autoIsolatedCount: autoIsolatedCount,
@@ -388,7 +527,7 @@ actor BookSourceStoreActor {
         }
     }
 
-    /// 后台切换单个书源启停状态（同步刷新内存摘要，避免全表重载）
+    /// 后台切换单个书源启停状态
     func setEnabled(url: String, enabled: Bool) {
         let descriptor = FetchDescriptor<BookSourceRecord>(
             predicate: #Predicate<BookSourceRecord> { $0.bookSourceUrl == url }
@@ -398,7 +537,11 @@ actor BookSourceStoreActor {
             if enabled && rec.bookSourceGroup.contains("失效") {
                 rec.bookSourceGroup = Self.removeInvalidTag(from: rec.bookSourceGroup)
             }
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                AppLogger.storage.error("更新书源启停状态失败: \(error.localizedDescription, privacy: .public)")
+            }
         }
         invalidateCache()
     }
@@ -410,7 +553,11 @@ actor BookSourceStoreActor {
         )
         if let rec = try? modelContext.fetch(descriptor).first {
             modelContext.delete(rec)
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                AppLogger.storage.error("删除书源失败: \(error.localizedDescription, privacy: .public)")
+            }
         }
         invalidateCache()
     }
@@ -426,11 +573,15 @@ actor BookSourceStoreActor {
             if let enabled { rec.enabled = enabled }
             if let groupName { rec.bookSourceGroup = groupName }
         }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("批量更新书源失败: \(error.localizedDescription, privacy: .public)")
+        }
         invalidateCache()
     }
 
-    /// 后台单次事务批量写回书源健康校验结果（有效源启用并移出失效标签，失效源禁用并打上“失效”标签沉底）
+    /// 后台单次事务批量写回书源健康校验结果
     func batchApplyHealthResults(validUrls: [String], invalidUrls: [String]) {
         guard !validUrls.isEmpty || !invalidUrls.isEmpty else { return }
         let validSet = Set(validUrls)
@@ -451,7 +602,11 @@ actor BookSourceStoreActor {
                 }
             }
         }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("保存书源校验结果失败: \(error.localizedDescription, privacy: .public)")
+        }
         invalidateCache()
     }
 
@@ -462,21 +617,31 @@ actor BookSourceStoreActor {
         )
         let disabled = (try? modelContext.fetch(descriptor)) ?? []
         for rec in disabled { modelContext.delete(rec) }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("清理禁用书源失败: \(error.localizedDescription, privacy: .public)")
+        }
         invalidateCache()
         return disabled.count
     }
 
     /// 后台清理所有已标记“失效”的书源
     func deleteInvalidSources() -> Int {
-        let all = (try? modelContext.fetch(FetchDescriptor<BookSourceRecord>())) ?? []
+        var descriptor = FetchDescriptor<BookSourceRecord>()
+        descriptor.propertiesToFetch = [\.bookSourceGroup]
+        let all = (try? modelContext.fetch(descriptor)) ?? []
         var removed = 0
         for rec in all where rec.bookSourceGroup.contains("失效") || rec.bookSourceGroup.contains("无效") {
             modelContext.delete(rec)
             removed += 1
         }
         if removed > 0 {
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                AppLogger.storage.error("清理失效书源失败: \(error.localizedDescription, privacy: .public)")
+            }
             invalidateCache()
         }
         return removed
@@ -509,13 +674,17 @@ actor BookSourceStoreActor {
         } else {
             modelContext.insert(BookSourceRecord(from: source))
         }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("保存编辑书源失败: \(error.localizedDescription, privacy: .public)")
+        }
         invalidateCache()
     }
 
     // MARK: - 容错与校验辅助
 
-    private static func isValidSourceURL(_ urlString: String) -> Bool {
+    static func isValidSourceURL(_ urlString: String) -> Bool {
         guard !urlString.isEmpty else { return false }
         let lower = urlString.lowercased()
         guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
@@ -528,26 +697,5 @@ actor BookSourceStoreActor {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && $0 != "失效" && $0 != "无效" }
             .joined(separator: ",")
-    }
-
-    private static func parseInt(_ value: Any?, default def: Int) -> Int {
-        if let i = value as? Int { return i }
-        if let n = value as? NSNumber { return n.intValue }
-        if let s = value as? String, let i = Int(s) { return i }
-        return def
-    }
-
-    private static func parseInt64(_ value: Any?, default def: Int64) -> Int64 {
-        if let i = value as? Int64 { return i }
-        if let n = value as? NSNumber { return n.int64Value }
-        if let s = value as? String, let i = Int64(s) { return i }
-        return def
-    }
-
-    private static func parseBool(_ value: Any?, default def: Bool) -> Bool {
-        if let b = value as? Bool { return b }
-        if let n = value as? NSNumber { return n.intValue != 0 }
-        if let s = value as? String { return s.lowercased() == "true" || s == "1" }
-        return def
     }
 }

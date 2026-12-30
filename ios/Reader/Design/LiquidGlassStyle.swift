@@ -1,6 +1,43 @@
 import SwiftUI
 import UIKit
 
+// MARK: - 统一设计令牌（Apple Books 书房视觉体系 + 系统 iOS 蓝 #007AFF + iOS 27 Liquid Glass 功能层规范）
+
+enum DesignTokens {
+    enum Spacing {
+        static let xs: CGFloat = 4
+        static let sm: CGFloat = 8
+        static let md: CGFloat = 12
+        static let lg: CGFloat = 16
+        static let xl: CGFloat = 20
+        static let xxl: CGFloat = 24
+    }
+
+    enum CornerRadius {
+        static let cover: CGFloat = 8
+        static let control: CGFloat = 12
+        static let card: CGFloat = 18
+        static let panel: CGFloat = 24
+        static let sheet: CGFloat = 28
+    }
+
+    enum Typography {
+        static let sectionTitle: Font = .title2.weight(.bold)
+        static let cardTitle: Font = .headline
+        static let body: Font = .subheadline
+        static let caption: Font = .caption
+        static let badge: Font = .caption2.weight(.semibold)
+    }
+
+    enum Colors {
+        static var pageBackground: Color { Color(.systemBackground) }
+        static var cardSurface: Color { Color(.secondarySystemBackground) }
+        static var subtleFill: Color { Color(.tertiarySystemFill) }
+        static var accent: Color { Color.accentColor } // iOS 系统蓝 #007AFF (浅色) / #0A84FF (深色)
+        static var mediaScrim: Color { Color.black.opacity(0.35) }
+    }
+}
+
 // MARK: - Apple Books 书房质感 + Apple Official HIG Materials / Liquid Glass 适配层
 // 严格遵循 Apple Developer Documentation《Adopting Liquid Glass》与 HIG《Materials》：
 // 1. Liquid Glass 仅用于功能层（导航、工具栏、标签栏、悬浮按钮、分段控件、阅读器悬浮 HUD）。

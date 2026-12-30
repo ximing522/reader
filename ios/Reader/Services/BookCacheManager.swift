@@ -43,9 +43,9 @@ final class BookCacheManager {
         completedCount = 0
         totalCount = slice.count
 
-        let tasksPayload: [(chapterIndex: Int, url: String, baseUrl: String, nextUrl: String?)] = slice.map { ch in
+        let tasksPayload: [(chapterIndex: Int, url: String, title: String, baseUrl: String, nextUrl: String?)] = slice.map { ch in
             let next = sorted.first(where: { $0.index == ch.index + 1 })?.url
-            return (ch.index, ch.url, ch.baseUrl, next)
+            return (ch.index, ch.url, ch.title, ch.baseUrl, next)
         }
 
         currentTask = Task.detached(priority: .utility) {
@@ -58,7 +58,13 @@ final class BookCacheManager {
                     source: source,
                     nextChapterUrl: item.nextUrl
                 ) {
-                    await store.saveCachedContent(bookUrl: bookUrl, chapterIndex: item.chapterIndex, chapterUrl: item.url, content: content)
+                    await store.saveCachedContent(
+                        bookUrl: bookUrl,
+                        chapterIndex: item.chapterIndex,
+                        chapterUrl: item.url,
+                        chapterTitle: item.title,
+                        content: content
+                    )
                 }
                 await MainActor.run {
                     self.completedCount += 1

@@ -697,7 +697,11 @@ struct BookshelfView: View {
                 continue
             }
         }
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("刷新书架章节后保存失败: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func addBookByURL(_ urlString: String) async {
@@ -744,6 +748,7 @@ struct BookshelfView: View {
             try modelContext.save()
             alertMessage = "已成功添加《\(book.name)》"
         } catch {
+            AppLogger.network.error("按网址添加书籍失败: \(error.localizedDescription, privacy: .public)")
             alertMessage = "解析失败：\(error.localizedDescription)"
         }
     }
@@ -752,136 +757,22 @@ struct BookshelfView: View {
         let targetUrl = book.bookUrl
         let container = modelContext.container
         if book.isLocal, let fileURL = book.localFileURL {
-            try? FileManager.default.removeItem(at: fileURL)
+            do {
+                try FileManager.default.removeItem(at: fileURL)
+            } catch {
+                AppLogger.storage.error("删除本地书籍文件失败: \(error.localizedDescription, privacy: .public)")
+            }
         }
         modelContext.delete(book)
-        try? modelContext.save()
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("移出书架保存失败: \(error.localizedDescription, privacy: .public)")
+            alertMessage = "移出书架失败：\(error.localizedDescription)"
+        }
         Task.detached(priority: .utility) {
             let chapterActor = ChapterStoreActor(modelContainer: container)
             await chapterActor.deleteChapters(bookUrl: targetUrl)
         }
-    }
-}
-
-/// 分组管理弹窗
-struct GroupManageSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.modelContext) private var modelContext
-    @Query(sort: \BookGroupRecord.sortOrder) private var groups: [BookGroupRecord]
-    @State private var newGroupName: String = ""
-    @State private var renamingGroup: BookGroupRecord? = nil
-    @State private var renameText: String = ""
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("新建分组") {
-                    HStack {
-                        TextField("输入分组名称（如：玄幻、追更）", text: $newGroupName)
-                        Button("添加") {
-                            let trimmed = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else { return }
-                            let nextId = (groups.map(\.groupId).max() ?? 0) + 1
-                            modelContext.insert(BookGroupRecord(groupId: nextId, name: trimmed, sortOrder: nextId))
-                            try? modelContext.save()
-                            newGroupName = ""
-                        }
-                        .disabled(newGroupName.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                }
-                Section("已有分组（点击可重命名）") {
-                    if groups.isEmpty {
-                        Text("暂无自定义分组").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(groups) { g in
-                            HStack {
-                                Button(g.name) {
-                                    renamingGroup = g
-                                    renameText = g.name
-                                }
-                                .foregroundStyle(.primary)
-                                Spacer()
-                                Toggle("", isOn: Binding(
-                                    get: { g.isVisible },
-                                    set: { g.isVisible = $0; try? modelContext.save() }
-                                ))
-                                .labelsHidden()
-                            }
-                        }
-                        .onDelete { offsets in
-                            for idx in offsets { modelContext.delete(groups[idx]) }
-                            try? modelContext.save()
-                        }
-                    }
-                }
-            }
-            .navigationTitle("书架分组管理")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
-            }
-            .alert("重命名分组", isPresented: Binding(
-                get: { renamingGroup != nil },
-                set: { if !$0 { renamingGroup = nil } }
-            )) {
-                TextField("新分组名称", text: $renameText)
-                Button("取消", role: .cancel) {}
-                Button("保存") {
-                    let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty, let g = renamingGroup {
-                        g.name = trimmed
-                        try? modelContext.save()
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// 移动书籍分组弹窗
-struct AssignGroupSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.modelContext) private var modelContext
-    @Query(sort: \BookGroupRecord.sortOrder) private var groups: [BookGroupRecord]
-    let books: [Book]
-    var onDone: (() -> Void)? = nil
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Button { assign(groupId: 0) } label: {
-                    HStack {
-                        Text("未分组")
-                        Spacer()
-                        if books.count == 1 && books[0].groupId == 0 {
-                            Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                        }
-                    }
-                }
-                ForEach(groups) { g in
-                    Button { assign(groupId: g.groupId) } label: {
-                        HStack {
-                            Text(g.name)
-                            Spacer()
-                            if books.count == 1 && books[0].groupId == g.groupId {
-                                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("移动到分组 (\(books.count) 本)")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-            }
-        }
-    }
-
-    private func assign(groupId: Int) {
-        for book in books { book.groupId = groupId }
-        try? modelContext.save()
-        onDone?()
-        dismiss()
     }
 }

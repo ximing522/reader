@@ -518,8 +518,11 @@ struct ReaderSettingsSheet: View {
                     .background(Color(.tertiarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("减小\(title)")
 
             Slider(value: value, in: range, step: step)
+                .accessibilityLabel(title)
+                .accessibilityValue(format(value.wrappedValue))
                 .onChange(of: value.wrappedValue) { _, _ in onLayoutChanged() }
 
             Button {
@@ -534,6 +537,7 @@ struct ReaderSettingsSheet: View {
                     .background(Color(.tertiarySystemFill), in: Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("增大\(title)")
 
             Text(format(value.wrappedValue))
                 .font(.caption.monospacedDigit())

@@ -1,5 +1,5 @@
 name: Build & Package Unsigned iOS IPA
-description: Native Xcode archive + ad-hoc sign + IPA artifact upload for Reader iOS
+description: Native Xcode unit tests + archive + ad-hoc sign + IPA artifact upload with SPM & XcodeGen caching
 
 inputs:
   version:
@@ -23,6 +23,12 @@ runs:
         xcodebuild -version
         swift --version
 
+    - name: Cache XcodeGen
+      uses: actions/cache@v4
+      with:
+        path: /tmp/xcodegen-dl
+        key: xcodegen-${{ runner.os }}-${{ runner.arch }}-v1
+
     - name: Install XcodeGen
       shell: bash
       env:
@@ -30,19 +36,20 @@ runs:
         HOMEBREW_NO_INSTALL_CLEANUP: 1
       run: |
         if ! command -v xcodegen &> /dev/null; then
-          rm -rf /tmp/xcodegen-dl
-          mkdir -p /tmp/xcodegen-dl
-          if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen-dl/xcodegen.zip \
-            && unzip -q /tmp/xcodegen-dl/xcodegen.zip -d /tmp/xcodegen-dl; then
-            XCG_BIN=$(find /tmp/xcodegen-dl -type f -name xcodegen | head -n 1)
-            if [ -n "$XCG_BIN" ]; then
-              chmod +x "$XCG_BIN"
-              XCG_DIR=$(dirname "$XCG_BIN")
-              echo "$XCG_DIR" >> "$GITHUB_PATH"
-              export PATH="$XCG_DIR:$PATH"
-            else
-              brew install xcodegen
+          XCG_BIN=$(find /tmp/xcodegen-dl -type f -name xcodegen 2>/dev/null | head -n 1 || true)
+          if [ -z "$XCG_BIN" ]; then
+            rm -rf /tmp/xcodegen-dl
+            mkdir -p /tmp/xcodegen-dl
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen-dl/xcodegen.zip \
+              && unzip -q /tmp/xcodegen-dl/xcodegen.zip -d /tmp/xcodegen-dl; then
+              XCG_BIN=$(find /tmp/xcodegen-dl -type f -name xcodegen 2>/dev/null | head -n 1 || true)
             fi
+          fi
+          if [ -n "$XCG_BIN" ]; then
+            chmod +x "$XCG_BIN"
+            XCG_DIR=$(dirname "$XCG_BIN")
+            echo "$XCG_DIR" >> "$GITHUB_PATH"
+            export PATH="$XCG_DIR:$PATH"
           else
             brew install xcodegen
           fi
@@ -58,10 +65,51 @@ runs:
       working-directory: ios
       run: xcodegen generate
 
+    - name: Cache Swift Package Manager dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          ios/build/SourcePackages
+          ~/Library/Caches/org.swift.swiftpm
+        key: spm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ios/project.yml') }}
+        restore-keys: |
+          spm-${{ runner.os }}-${{ runner.arch }}-
+
     - name: Resolve Swift Package dependencies
       shell: bash
       working-directory: ios
-      run: xcodebuild -resolvePackageDependencies -project Reader.xcodeproj -scheme Reader
+      run: |
+        xcodebuild -resolvePackageDependencies \
+          -project Reader.xcodeproj \
+          -scheme Reader \
+          -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+
+    - name: Run Unit Tests (ReaderTests)
+      shell: bash
+      working-directory: ios
+      run: |
+        set -o pipefail
+        SIM_UDID=$(xcrun simctl list devices available | grep -i "iPhone" | grep -Eo '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' | head -n 1 || true)
+        if [ -n "$SIM_UDID" ]; then
+          echo "Running ReaderTests on simulator $SIM_UDID"
+          xcodebuild test \
+            -project Reader.xcodeproj \
+            -scheme Reader \
+            -destination "id=$SIM_UDID" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            | tee test.log
+        else
+          echo "No iPhone simulator preinstalled on runner; compiling test target for generic iOS simulator instead."
+          xcodebuild build-for-testing \
+            -project Reader.xcodeproj \
+            -scheme Reader \
+            -destination "generic/platform=iOS Simulator" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO
+        fi
 
     - name: Build & Archive Unsigned iOS App
       shell: bash
@@ -74,6 +122,7 @@ runs:
           -configuration Release \
           -destination "generic/platform=iOS" \
           -archivePath "$PWD/build/Reader.xcarchive" \
+          -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
           MARKETING_VERSION="${{ inputs.version }}" \
           CURRENT_PROJECT_VERSION="${{ inputs.build-number }}" \
           CODE_SIGN_IDENTITY="" \

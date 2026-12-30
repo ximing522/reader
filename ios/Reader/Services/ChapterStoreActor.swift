@@ -57,39 +57,103 @@ actor ChapterStoreActor {
         }
     }
 
-    /// 后台按需读取单章已缓存正文（严格校验 chapterUrl 匹配且内容无乱码，杜绝串章与旧乱码缓存污染）
-    func fetchCachedContent(bookUrl: String, chapterIndex: Int, expectedUrl: String? = nil) -> String? {
-        let descriptor = FetchDescriptor<BookChapter>(
-            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
-        )
-        guard let ch = try? modelContext.fetch(descriptor).first else { return nil }
-        if let expectedUrl, !expectedUrl.isEmpty, ch.url != expectedUrl {
-            return nil
+    /// 后台按需读取单章已缓存正文（以 bookUrl + chapterUrl 为主校验键，辅以 chapterTitle 核验并自动判废乱码缓存，彻底杜绝换源/重排串章）
+    func fetchCachedContent(
+        bookUrl: String,
+        chapterIndex: Int,
+        expectedUrl: String? = nil,
+        expectedTitle: String? = nil
+    ) -> String? {
+        var matched: BookChapter? = nil
+
+        if let expectedUrl, !expectedUrl.isEmpty {
+            let urlDescriptor = FetchDescriptor<BookChapter>(
+                predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.url == expectedUrl }
+            )
+            matched = (try? modelContext.fetch(urlDescriptor))?.first
         }
+
+        if matched == nil {
+            let idxDescriptor = FetchDescriptor<BookChapter>(
+                predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
+            )
+            if let candidate = (try? modelContext.fetch(idxDescriptor))?.first {
+                if let expectedUrl, !expectedUrl.isEmpty, candidate.url != expectedUrl {
+                    return nil
+                }
+                matched = candidate
+            }
+        }
+
+        guard let ch = matched else { return nil }
+
+        // 核验章节标题一致性（防同一 URL/索引复用指向另一章节时发生串章）
+        if let expectedTitle {
+            let lhs = ch.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rhs = expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lhs.isEmpty && !rhs.isEmpty && lhs != rhs {
+                return nil
+            }
+        }
+
         guard let content = ch.cachedContent, !content.isEmpty else { return nil }
-        // 若旧缓存已被历史编码错误污染为乱码，自动判废并触发重新拉取
         if CharsetDecoder.looksCorrupted(content) {
             ch.cachedContent = nil
             ch.isDownloaded = false
-            try? modelContext.save()
+            do {
+                try modelContext.save()
+            } catch {
+                AppLogger.storage.error("清理受损缓存失败: \(error.localizedDescription, privacy: .public)")
+            }
             return nil
         }
         return content
     }
 
-    /// 后台保存单章缓存正文（严格校验 chapterUrl 匹配且正文非乱码，防止并发竞态写串章）
-    func saveCachedContent(bookUrl: String, chapterIndex: Int, chapterUrl: String? = nil, content: String) {
+    /// 后台保存单章缓存正文（严格校验 bookUrl + chapterUrl + title 一致且正文非乱码，防止并发竞态写串章）
+    func saveCachedContent(
+        bookUrl: String,
+        chapterIndex: Int,
+        chapterUrl: String? = nil,
+        chapterTitle: String? = nil,
+        content: String
+    ) {
         guard !content.isEmpty, !CharsetDecoder.looksCorrupted(content) else { return }
-        let descriptor = FetchDescriptor<BookChapter>(
-            predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
-        )
-        if let ch = try? modelContext.fetch(descriptor).first {
-            if let chapterUrl, !chapterUrl.isEmpty, ch.url != chapterUrl {
+
+        var target: BookChapter? = nil
+        if let chapterUrl, !chapterUrl.isEmpty {
+            let urlDescriptor = FetchDescriptor<BookChapter>(
+                predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.url == chapterUrl }
+            )
+            target = (try? modelContext.fetch(urlDescriptor))?.first
+        }
+        if target == nil {
+            let idxDescriptor = FetchDescriptor<BookChapter>(
+                predicate: #Predicate<BookChapter> { $0.bookUrl == bookUrl && $0.index == chapterIndex }
+            )
+            if let candidate = (try? modelContext.fetch(idxDescriptor))?.first {
+                if let chapterUrl, !chapterUrl.isEmpty, candidate.url != chapterUrl {
+                    return
+                }
+                target = candidate
+            }
+        }
+
+        guard let ch = target else { return }
+        if let chapterTitle {
+            let lhs = ch.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rhs = chapterTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lhs.isEmpty && !rhs.isEmpty && lhs != rhs {
                 return
             }
-            ch.cachedContent = content
-            ch.isDownloaded = true
-            try? modelContext.save()
+        }
+
+        ch.cachedContent = content
+        ch.isDownloaded = true
+        do {
+            try modelContext.save()
+        } catch {
+            AppLogger.storage.error("保存章节缓存失败: \(error.localizedDescription, privacy: .public)")
         }
     }
 

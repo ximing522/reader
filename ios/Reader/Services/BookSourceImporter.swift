@@ -222,6 +222,11 @@ actor BookSourceStoreActor {
         cachedStats = nil
     }
 
+    /// 供备份恢复等外部批量写入后立即失效内存书源索引缓存
+    func invalidateExternalCache() {
+        invalidateCache()
+    }
+
     private func buildCache(from summariesInput: [BookSourceSummary]) -> ([BookSourceSummary], BookSourceStats) {
         var enabledCount = 0
         var invalidCount = 0

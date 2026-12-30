@@ -375,10 +375,11 @@ final class AppSettings {
         activeTheme.isDark
     }
 
-    func toggleNightMode() {
+    func toggleNightMode(currentlyDark: Bool? = nil) {
+        let darkNow = currentlyDark ?? isNightTheme
         followSystemAppearance = false
         useCustomColors = false
-        if isNightTheme {
+        if darkNow {
             themeId = "original"
         } else {
             themeId = "night"

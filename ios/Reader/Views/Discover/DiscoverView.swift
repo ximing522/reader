@@ -30,25 +30,22 @@ struct DiscoverView: View {
     @State private var newRssUrl: String = ""
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
+        VStack(spacing: 0) {
+            Picker("发现模块", selection: $activeMode) {
+                Text("搜书与发现").tag(0)
+                Text("RSS 订阅 (\(rssSources.count))").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
 
-            VStack(spacing: 0) {
-                Picker("发现模块", selection: $activeMode) {
-                    Text("搜书与发现").tag(0)
-                    Text("RSS 订阅 (\(rssSources.count))").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-
-                if activeMode == 0 {
-                    bookDiscoverContent
-                } else {
-                    rssSubscriptionContent
-                }
+            if activeMode == 0 {
+                bookDiscoverContent
+            } else {
+                rssSubscriptionContent
             }
         }
+        .background(NeutralPageBackground())
         .navigationTitle("发现")
         .navigationBarTitleDisplayMode(.large)
         .searchable(text: $keyword, prompt: activeMode == 0 ? "多源并发搜索书名或作者" : "筛选订阅源名称")
@@ -175,6 +172,7 @@ struct DiscoverView: View {
                                 .liquidGlassCapsule(variant: .regular)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("搜索历史 \(term)")
                     }
                 }
             }
@@ -347,6 +345,7 @@ struct DiscoverView: View {
                             .contentSurfaceCard(cornerRadius: 20, padding: 12)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("\(group.primary.name)，作者 \(group.primary.author)，共 \(group.sourceCount) 个书源")
                     }
 
                     // 相似推荐（基于当前结果作者/分类一键延伸探索）

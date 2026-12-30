@@ -62,48 +62,47 @@ struct ExploreFeedView: View {
     @State private var selectedItem: SearchBookItem? = nil
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-            ScrollView {
-                LazyVStack(spacing: 10) {
-                    ForEach(items) { item in
-                        Button { selectedItem = item } label: {
-                            HStack(spacing: DesignTokens.Spacing.md) {
-                                BookCoverView(coverUrl: item.coverUrl, title: item.name, author: item.author, cornerRadius: DesignTokens.CornerRadius.cover)
-                                    .frame(width: 58, height: 80)
-                                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                                    Text(item.name).font(.headline).foregroundStyle(.primary).lineLimit(1)
-                                    Text(item.author).font(.caption).foregroundStyle(.secondary)
-                                    if let intro = item.intro {
-                                        Text(intro).font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
-                                    }
+        ScrollView {
+            LazyVStack(spacing: 10) {
+                ForEach(items) { item in
+                    Button { selectedItem = item } label: {
+                        HStack(spacing: DesignTokens.Spacing.md) {
+                            BookCoverView(coverUrl: item.coverUrl, title: item.name, author: item.author, cornerRadius: DesignTokens.CornerRadius.cover)
+                                .frame(width: 58, height: 80)
+                            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                                Text(item.name).font(.headline).foregroundStyle(.primary).lineLimit(1)
+                                Text(item.author).font(.caption).foregroundStyle(.secondary)
+                                if let intro = item.intro {
+                                    Text(intro).font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
                                 }
-                                Spacer()
                             }
-                            .contentSurfaceCard(cornerRadius: DesignTokens.CornerRadius.card, padding: DesignTokens.Spacing.md)
+                            Spacer()
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(item.name)，作者 \(item.author)")
+                        .contentSurfaceCard(cornerRadius: DesignTokens.CornerRadius.card, padding: DesignTokens.Spacing.md)
                     }
-
-                    if isLoading {
-                        ProgressView().padding()
-                    } else if let errorMsg {
-                        Text(errorMsg).font(.caption).foregroundStyle(.secondary).padding()
-                    } else if !items.isEmpty {
-                        Button("加载下一页") {
-                            page += 1
-                            Task { await loadPage() }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 22)
-                        .liquidGlassCapsule(variant: .regular)
-                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(item.name)，作者 \(item.author)")
                 }
-                .padding(DesignTokens.Spacing.lg)
+
+                if isLoading {
+                    ProgressView().padding()
+                } else if let errorMsg {
+                    Text(errorMsg).font(.caption).foregroundStyle(.secondary).padding()
+                } else if !items.isEmpty {
+                    Button("加载下一页") {
+                        page += 1
+                        Task { await loadPage() }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 22)
+                    .liquidGlassCapsule(variant: .regular)
+                }
             }
+            .padding(DesignTokens.Spacing.lg)
         }
+        .contentMargins(.bottom, 28, for: .scrollContent)
+        .background(NeutralPageBackground())
         .navigationTitle("\(source.bookSourceName) · \(kind.title)")
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadPage() }
@@ -139,39 +138,35 @@ struct RssFeedListView: View {
     @State private var errorMsg: String? = nil
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            List {
-                if isLoading && articles.isEmpty {
-                    HStack {
-                        Spacer()
-                        ProgressView("正在拉取订阅…")
-                        Spacer()
-                    }
-                } else if let errorMsg, articles.isEmpty {
-                    Text(errorMsg).foregroundStyle(.secondary)
-                } else {
-                    ForEach(articles) { art in
-                        NavigationLink {
-                            RssArticleDetailView(article: art)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(art.title).font(.headline).lineLimit(2)
-                                if !art.summary.isEmpty {
-                                    Text(art.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                }
-                                if !art.pubDate.isEmpty {
-                                    Text(art.pubDate).font(.caption2).foregroundStyle(.tertiary)
-                                }
+        List {
+            if isLoading && articles.isEmpty {
+                HStack {
+                    Spacer()
+                    ProgressView("正在拉取订阅…")
+                    Spacer()
+                }
+            } else if let errorMsg, articles.isEmpty {
+                Text(errorMsg).foregroundStyle(.secondary)
+            } else {
+                ForEach(articles) { art in
+                    NavigationLink {
+                        RssArticleDetailView(article: art)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(art.title).font(.headline).lineLimit(2)
+                            if !art.summary.isEmpty {
+                                Text(art.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
-                            .padding(.vertical, 4)
+                            if !art.pubDate.isEmpty {
+                                Text(art.pubDate).font(.caption2).foregroundStyle(.tertiary)
+                            }
                         }
+                        .padding(.vertical, 4)
                     }
                 }
             }
-            .appleBooksListSurface()
         }
+        .appleBooksListSurface()
         .navigationTitle(source.sourceName)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await loadFeed() }
@@ -196,23 +191,21 @@ struct RssArticleDetailView: View {
     let article: RssArticleItem
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(article.title).font(.title2.weight(.bold))
-                    if !article.pubDate.isEmpty {
-                        Text("\(article.sourceName) · \(article.pubDate)").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Divider()
-                    Text(article.summary.isEmpty ? "该条目仅提供外链，请点击右上角在浏览器中打开全文。" : article.summary)
-                        .font(.body)
-                        .lineSpacing(6)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(article.title).font(.title2.weight(.bold))
+                if !article.pubDate.isEmpty {
+                    Text("\(article.sourceName) · \(article.pubDate)").font(.caption).foregroundStyle(.secondary)
                 }
-                .padding(DesignTokens.Spacing.xl)
+                Divider()
+                Text(article.summary.isEmpty ? "该条目仅提供外链，请点击右上角在浏览器中打开全文。" : article.summary)
+                    .font(.body)
+                    .lineSpacing(6)
             }
+            .padding(DesignTokens.Spacing.xl)
         }
+        .contentMargins(.bottom, 28, for: .scrollContent)
+        .background(NeutralPageBackground())
         .navigationTitle("订阅阅读")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

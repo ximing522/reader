@@ -25,6 +25,7 @@ final class TTSService {
     var isSpeaking: Bool = false
     var isPaused: Bool = false
     var activeParagraphText: String = ""
+    var activeParagraphIndex: Int = 0
     var sleepTimerRemainingSeconds: Int = 0
     var statusNotice: String? = nil
 
@@ -64,6 +65,76 @@ final class TTSService {
             return s.customTTSName.isEmpty ? "自定义 TTS" : s.customTTSName
         }
         return "系统语音"
+    }
+
+    /// 将统一的设置倍速值（0.35...1.0，对应 0.7x...2.0x）映射为 AVSpeechUtterance 舒适语速（避免高倍速发尖失真）
+    static func systemSpeechRate(for rate: Float) -> Float {
+        let clamped = max(0.30, min(1.0, rate))
+        if clamped <= 0.5 {
+            return clamped
+        }
+        return min(AVSpeechUtteranceMaximumSpeechRate, 0.5 + (clamped - 0.5) * 0.48)
+    }
+
+    /// 兼容导入安卓 Legado HttpTTS JSON（支持单对象或数组，自动提取 name / url / method / headers / body）
+    @MainActor
+    static func importLegadoHttpTTS(from rawJSON: String) -> String? {
+        guard let data = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data) else {
+            return nil
+        }
+        let dict: [String: Any]?
+        if let single = parsed as? [String: Any] {
+            dict = single
+        } else if let arr = parsed as? [[String: Any]] {
+            dict = arr.first
+        } else {
+            dict = nil
+        }
+        guard let obj = dict, let rawUrl = obj["url"] as? String, !rawUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let settings = AppSettings.shared
+        let name = (obj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "导入的 HTTP TTS"
+        var urlPart = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        var method = "GET"
+        var body = ""
+        var headersStr = (obj["header"] as? String) ?? ""
+
+        // 解析 Legado 风格的 url,{ "method": "POST", "body": ..., "headers": ... }
+        if let commaRange = urlPart.range(of: ",{") {
+            let optPart = String(urlPart[urlPart.index(after: commaRange.lowerBound)...])
+            urlPart = String(urlPart[..<commaRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let optData = optPart.data(using: .utf8),
+               let optObj = try? JSONSerialization.jsonObject(with: optData) as? [String: Any] {
+                if let m = optObj["method"] as? String, m.uppercased() == "POST" {
+                    method = "POST"
+                }
+                if let b = optObj["body"] as? String {
+                    body = b
+                } else if let bObj = optObj["body"],
+                          JSONSerialization.isValidJSONObject(bObj),
+                          let bData = try? JSONSerialization.data(withJSONObject: bObj),
+                          let bStr = String(data: bData, encoding: .utf8) {
+                    body = bStr
+                }
+                if let hObj = optObj["headers"],
+                   JSONSerialization.isValidJSONObject(hObj),
+                   let hData = try? JSONSerialization.data(withJSONObject: hObj),
+                   let hStr = String(data: hData, encoding: .utf8) {
+                    headersStr = hStr
+                }
+            }
+        }
+
+        settings.customTTSName = name
+        settings.customTTSUrlTemplate = urlPart
+        settings.customTTSMethod = method
+        settings.customTTSBodyTemplate = body
+        settings.customTTSHeaders = headersStr
+        settings.customTTSEnabled = true
+        return name
     }
 
     func setSleepTimer(minutes: Int) {
@@ -132,6 +203,7 @@ final class TTSService {
         sleepTimerRemainingSeconds = 0
         paragraphs = []
         currentParagraphIndex = 0
+        activeParagraphIndex = 0
         prefetchedAudioData.removeAll()
         isSpeaking = false
         isPaused = false
@@ -179,15 +251,19 @@ final class TTSService {
 
     private func speakCurrentParagraph() {
         guard currentParagraphIndex < paragraphs.count else {
-            isSpeaking = false
-            isPaused = false
             activeParagraphText = ""
-            onChapterFinished?()
+            // 保留 isSpeaking 状态以便 ReaderView.onChapterFinished 无缝自动连播下一章；无回调或末章时再停止
+            if let onChapterFinished {
+                onChapterFinished()
+            } else {
+                stop()
+            }
             return
         }
 
         let idx = currentParagraphIndex
         let sentence = paragraphs[idx]
+        activeParagraphIndex = idx
         activeParagraphText = sentence
         updateNowPlaying(isPlaying: true)
 
@@ -203,7 +279,7 @@ final class TTSService {
 
     private func speakWithSystemVoice(sentence: String) {
         let utterance = AVSpeechUtterance(string: sentence)
-        utterance.rate = AppSettings.shared.ttsRate
+        utterance.rate = Self.systemSpeechRate(for: AppSettings.shared.ttsRate)
         utterance.pitchMultiplier = max(0.6, min(1.5, AppSettings.shared.ttsPitch))
         utterance.postUtteranceDelay = 0.14
 

@@ -13,6 +13,7 @@ struct ReplaceRuleListView: View {
     @State private var showURLImport: Bool = false
     @State private var importURLText: String = ""
     @State private var showFileImporter: Bool = false
+    @State private var exportFileURL: URL? = nil
     @State private var alertMessage: String? = nil
 
     var body: some View {
@@ -124,8 +125,14 @@ struct ReplaceRuleListView: View {
                     Button {
                         exportToClipboard()
                     } label: {
-                        Label("复制全部规则 JSON", systemImage: "square.and.arrow.up")
+                        Label("复制全部规则 JSON", systemImage: "doc.on.doc")
                     }
+                    Button {
+                        exportToFile()
+                    } label: {
+                        Label("导出 replaceRule.json 文件", systemImage: "square.and.arrow.up")
+                    }
+                    .disabled(rules.isEmpty)
                 } label: {
                     Image(systemName: "plus.circle")
                 }
@@ -155,6 +162,15 @@ struct ReplaceRuleListView: View {
         .sheet(isPresented: $showEditor) {
             NavigationStack {
                 ReplaceRuleEditorSheet(existing: editingRule)
+            }
+            .appleBooksSheetStyle()
+        }
+        .sheet(isPresented: Binding(
+            get: { exportFileURL != nil },
+            set: { if !$0 { exportFileURL = nil } }
+        )) {
+            if let fileURL = exportFileURL {
+                ShareSheetView(activityItems: [fileURL])
             }
         }
         .alert("替换规则", isPresented: Binding(
@@ -206,6 +222,24 @@ struct ReplaceRuleListView: View {
         if let data = try? encoder.encode(dtos), let str = String(data: data, encoding: .utf8) {
             UIPasteboard.general.string = str
             alertMessage = "已复制 \(dtos.count) 条替换规则到剪贴板"
+        }
+    }
+
+    private func exportToFile() {
+        let dtos = rules.map { LegadoReplaceRuleDTO(from: $0) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        guard let data = try? encoder.encode(dtos) else {
+            alertMessage = "导出替换规则失败"
+            return
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("replaceRule.json")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            exportFileURL = tmp
+        } catch {
+            AppLogger.backup.error("导出 replaceRule.json 失败: \(error.localizedDescription, privacy: .public)")
+            alertMessage = "导出失败：\(error.localizedDescription)"
         }
     }
 

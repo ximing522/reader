@@ -71,7 +71,7 @@ enum ReaderChromeFormatter {
     /// 听读同步高亮：将当前朗读段落在当前页 NSAttributedString 中叠加上柔和 iOS 蓝底色
     static func applyTTSHighlight(to attr: NSAttributedString, activeParagraph: String?) -> NSAttributedString {
         guard let active = activeParagraph?.trimmingCharacters(in: .whitespacesAndNewlines),
-              active.count >= 4 else {
+              active.count >= 2 else {
             return attr
         }
         let fullStr = attr.string as NSString
@@ -562,35 +562,37 @@ private struct ReaderStaticPageBody: View {
 
     var body: some View {
         let renderedAttr = ReaderChromeFormatter.applyTTSHighlight(to: page.attributedText, activeParagraph: activeTTSParagraph)
+        let metrics = ReaderPageMetrics(viewportSize: .zero, chrome: chrome)
 
         VStack(alignment: .leading, spacing: 0) {
             if chrome.showHeader {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: metrics.dividerSpacing) {
                     Text(page.pageIndex == 0 ? bookName : page.chapterTitle)
                         .font(.system(size: chrome.headerFooterFontSize))
                         .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
                         .lineLimit(1)
+                        .frame(height: metrics.chromeLineHeight, alignment: .leading)
                     if chrome.showHeaderFooterDivider {
                         Rectangle()
                             .fill(theme.secondaryTextColor.opacity(0.18))
-                            .frame(height: 0.5)
+                            .frame(height: metrics.dividerThickness)
                     }
                 }
-                .padding(.top, max(2, chrome.marginTop * 0.25))
-                .padding(.bottom, max(4, chrome.marginTop * 0.35))
+                .padding(.top, metrics.headerTopPad)
+                .padding(.bottom, metrics.headerBottomGap)
             } else {
-                Spacer().frame(height: max(4, chrome.marginTop * 0.6))
+                Spacer().frame(height: metrics.noHeaderTopPad)
             }
 
             AttributedTextLabel(attributedString: renderedAttr, onHighlightSelection: onHighlightSelection)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             if chrome.showFooter {
-                VStack(spacing: 3) {
+                VStack(spacing: metrics.dividerSpacing) {
                     if chrome.showHeaderFooterDivider {
                         Rectangle()
                             .fill(theme.secondaryTextColor.opacity(0.18))
-                            .frame(height: 0.5)
+                            .frame(height: metrics.dividerThickness)
                     }
                     HStack {
                         Text(ReaderChromeFormatter.leftFooterText(progressText: chapterProgressText, chrome: chrome))
@@ -599,11 +601,12 @@ private struct ReaderStaticPageBody: View {
                     }
                     .font(.system(size: chrome.headerFooterFontSize).monospacedDigit())
                     .foregroundStyle(theme.secondaryTextColor.opacity(0.75))
+                    .frame(height: metrics.chromeLineHeight)
                 }
-                .padding(.top, max(4, chrome.marginBottom * 0.35))
-                .padding(.bottom, max(2, chrome.marginBottom * 0.25))
+                .padding(.top, metrics.footerTopGap)
+                .padding(.bottom, metrics.footerBottomPad)
             } else {
-                Spacer().frame(height: max(4, chrome.marginBottom * 0.6))
+                Spacer().frame(height: metrics.noFooterBottomPad)
             }
         }
         .padding(.leading, chrome.marginLeft)
@@ -706,7 +709,9 @@ final class SinglePageContentViewController: UIViewController {
         textView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(textView)
 
-        // 注意：本视图位于 ReaderView 的安全区内部 GeometryReader 中，直接对齐 view 顶部/底部即可避免双重安全区大留白
+        let metrics = ReaderPageMetrics(viewportSize: .zero, chrome: chrome)
+
+        // 注意：本视图位于 ReaderView 的安全区内部 GeometryReader 中，与 ReaderPaginator 共享同一 ReaderPageMetrics，杜绝双重安全区留白或底部裁切
         var constraints: [NSLayoutConstraint] = [
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight)
@@ -721,7 +726,8 @@ final class SinglePageContentViewController: UIViewController {
             view.addSubview(headerLabel)
 
             constraints.append(contentsOf: [
-                headerLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: max(2, chrome.marginTop * 0.25)),
+                headerLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: metrics.headerTopPad),
+                headerLabel.heightAnchor.constraint(equalToConstant: metrics.chromeLineHeight),
                 headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
                 headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight)
             ])
@@ -732,17 +738,17 @@ final class SinglePageContentViewController: UIViewController {
                 topDivider.translatesAutoresizingMaskIntoConstraints = false
                 view.addSubview(topDivider)
                 constraints.append(contentsOf: [
-                    topDivider.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 3),
+                    topDivider.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: metrics.dividerSpacing),
                     topDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
                     topDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
-                    topDivider.heightAnchor.constraint(equalToConstant: 0.5),
-                    textView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: max(4, chrome.marginTop * 0.35))
+                    topDivider.heightAnchor.constraint(equalToConstant: metrics.dividerThickness),
+                    textView.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: metrics.headerBottomGap)
                 ])
             } else {
-                constraints.append(textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: max(4, chrome.marginTop * 0.35)))
+                constraints.append(textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: metrics.headerBottomGap))
             }
         } else {
-            constraints.append(textView.topAnchor.constraint(equalTo: view.topAnchor, constant: max(4, chrome.marginTop * 0.6)))
+            constraints.append(textView.topAnchor.constraint(equalTo: view.topAnchor, constant: metrics.noHeaderTopPad))
         }
 
         if chrome.showFooter {
@@ -761,12 +767,13 @@ final class SinglePageContentViewController: UIViewController {
             view.addSubview(footerLeft)
             view.addSubview(footerRight)
 
-            let bottomPad = max(2, chrome.marginBottom * 0.25)
             constraints.append(contentsOf: [
                 footerLeft.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
-                footerLeft.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -bottomPad),
+                footerLeft.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -metrics.footerBottomPad),
+                footerLeft.heightAnchor.constraint(equalToConstant: metrics.chromeLineHeight),
                 footerRight.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
-                footerRight.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -bottomPad)
+                footerRight.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -metrics.footerBottomPad),
+                footerRight.heightAnchor.constraint(equalToConstant: metrics.chromeLineHeight)
             ])
 
             if chrome.showHeaderFooterDivider {
@@ -775,17 +782,17 @@ final class SinglePageContentViewController: UIViewController {
                 bottomDivider.translatesAutoresizingMaskIntoConstraints = false
                 view.addSubview(bottomDivider)
                 constraints.append(contentsOf: [
-                    bottomDivider.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -3),
+                    bottomDivider.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -metrics.dividerSpacing),
                     bottomDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: chrome.marginLeft),
                     bottomDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -chrome.marginRight),
-                    bottomDivider.heightAnchor.constraint(equalToConstant: 0.5),
-                    textView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -max(4, chrome.marginBottom * 0.35))
+                    bottomDivider.heightAnchor.constraint(equalToConstant: metrics.dividerThickness),
+                    textView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -metrics.footerTopGap)
                 ])
             } else {
-                constraints.append(textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -max(4, chrome.marginBottom * 0.35)))
+                constraints.append(textView.bottomAnchor.constraint(equalTo: footerLeft.topAnchor, constant: -metrics.footerTopGap))
             }
         } else {
-            constraints.append(textView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -max(4, chrome.marginBottom * 0.6)))
+            constraints.append(textView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -metrics.noFooterBottomPad))
         }
 
         NSLayoutConstraint.activate(constraints)

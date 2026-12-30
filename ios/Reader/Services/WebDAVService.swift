@@ -290,6 +290,7 @@ enum BackupManager {
         var importedBooks = 0
         var importedSources = 0
         var importedRules = 0
+        var importedBookmarks = 0
         var importedGroups = 0
 
         // 恢复书源
@@ -336,6 +337,14 @@ enum BackupManager {
                     if let idx = dto.durChapterIndex { book.durChapterIndex = idx }
                     if let title = dto.durChapterTitle { book.durChapterTitle = title }
                     if let pos = dto.durChapterPos { book.durChapterPos = pos }
+                    if let ts = dto.durChapterTime, ts > 0 {
+                        book.durChapterTime = Date(timeIntervalSince1970: Double(ts) / 1000.0)
+                    }
+                    if let latest = dto.latestChapterTitle, !latest.isEmpty { book.latestChapterTitle = latest }
+                    if let total = dto.totalChapterNum, total > 0 { book.totalChapterNum = total }
+                    if let cover = dto.coverUrl, !cover.isEmpty, (book.coverUrl?.isEmpty ?? true) { book.coverUrl = cover }
+                    if let g = dto.group { book.groupId = g }
+                    if let useRep = dto.useReplaceRule { book.useReplaceRule = useRep }
                 } else {
                     let book = Book(
                         bookUrl: dto.bookUrl,
@@ -357,23 +366,76 @@ enum BackupManager {
                     book.durChapterIndex = dto.durChapterIndex ?? 0
                     book.durChapterTitle = dto.durChapterTitle
                     book.durChapterPos = dto.durChapterPos ?? 0
+                    if let ts = dto.durChapterTime, ts > 0 {
+                        book.durChapterTime = Date(timeIntervalSince1970: Double(ts) / 1000.0)
+                    }
+                    if let useRep = dto.useReplaceRule { book.useReplaceRule = useRep }
                     modelContext.insert(book)
                 }
                 importedBooks += 1
             }
         }
 
-        // 恢复替换规则
+        // 恢复替换规则（按名称 + 表达式去重，避免多次恢复产生重复规则）
         let ruleFile = extractDir.appendingPathComponent("replaceRule.json")
         if let rData = try? Data(contentsOf: ruleFile),
            let dtos = try? JSONDecoder().decode([LegadoReplaceRuleDTO].self, from: rData) {
+            let existingRules = (try? modelContext.fetch(FetchDescriptor<ReplaceRuleRecord>())) ?? []
+            var existingRuleKeys = Set(existingRules.map { "\($0.name)|\($0.pattern)" })
             for dto in dtos {
-                modelContext.insert(dto.toRecord())
-                importedRules += 1
+                let key = "\(dto.name)|\(dto.pattern)"
+                if existingRuleKeys.insert(key).inserted {
+                    modelContext.insert(dto.toRecord())
+                    importedRules += 1
+                }
+            }
+        }
+
+        // 恢复书签与划线笔记（兼容安卓 Legado bookmark.json，按书名+章节+位置+引文去重）
+        let bookmarkFile = extractDir.appendingPathComponent("bookmark.json")
+        if let bmData = try? Data(contentsOf: bookmarkFile),
+           let dtos = try? JSONDecoder().decode([LegadoBookmarkDTO].self, from: bmData) {
+            let allBooksNow = (try? modelContext.fetch(FetchDescriptor<Book>())) ?? []
+            let bookUrlByKey = Dictionary(
+                allBooksNow.map { ("\($0.name)|\($0.author)", $0.bookUrl) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let existingBookmarks = (try? modelContext.fetch(FetchDescriptor<BookmarkRecord>())) ?? []
+            var existingBmKeys = Set(existingBookmarks.map { "\($0.bookName)|\($0.chapterIndex)|\($0.chapterPos)|\($0.quoteText)" })
+            for dto in dtos {
+                let quote = dto.bookText ?? ""
+                let pos = dto.chapterPos ?? 0
+                let dedupKey = "\(dto.bookName)|\(dto.chapterIndex)|\(pos)|\(quote)"
+                guard existingBmKeys.insert(dedupKey).inserted else { continue }
+                let resolvedBookUrl = dto.bookUrl
+                    ?? bookUrlByKey["\(dto.bookName)|\(dto.bookAuthor)"]
+                    ?? ""
+                let createdAt: Date = {
+                    if let ts = dto.time, ts > 0 {
+                        return Date(timeIntervalSince1970: Double(ts) / 1000.0)
+                    }
+                    return Date()
+                }()
+                modelContext.insert(BookmarkRecord(
+                    bookUrl: resolvedBookUrl,
+                    bookName: dto.bookName,
+                    bookAuthor: dto.bookAuthor,
+                    chapterIndex: dto.chapterIndex,
+                    chapterTitle: dto.chapterName,
+                    chapterPos: pos,
+                    quoteText: quote,
+                    note: dto.content ?? "",
+                    createdAt: createdAt
+                ))
+                importedBookmarks += 1
             }
         }
 
         try modelContext.save()
-        return "恢复完成：书架 \(importedBooks) 本、书源 \(importedSources) 个、分组 \(importedGroups) 个、替换规则 \(importedRules) 条"
+        let container = modelContext.container
+        Task {
+            await BookSourceStoreActor.shared(for: container).invalidateExternalCache()
+        }
+        return "恢复完成：书架 \(importedBooks) 本、书源 \(importedSources) 个、分组 \(importedGroups) 个、替换规则 \(importedRules) 条、书签 \(importedBookmarks) 条"
     }
 }

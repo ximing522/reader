@@ -25,21 +25,19 @@ struct BookDetailView: View {
     }
 
     var body: some View {
-        ZStack {
-            NeutralPageBackground()
-
-            ScrollView {
-                VStack(spacing: 16) {
-                    heroCoverHeader
-                    actionBar
-                    introCard
-                    tocCard
-                    optionsCard
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+        ScrollView {
+            VStack(spacing: 16) {
+                heroCoverHeader
+                actionBar
+                introCard
+                tocCard
+                optionsCard
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
+        .contentMargins(.bottom, 28, for: .scrollContent)
+        .background(NeutralPageBackground())
         .navigationTitle("书籍详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -58,7 +56,14 @@ struct BookDetailView: View {
             }
         }
         .sheet(isPresented: $showChangeSource) {
-            ChangeSourceSheet(book: book)
+            ChangeSourceSheet(book: book) {
+                Task {
+                    let actor = BookSourceStoreActor.shared(for: modelContext.container)
+                    bookSource = await actor.fetchFullSource(url: book.origin)
+                    await loadLocalChapters()
+                    statusMessage = "已切换至「\(book.originName)」，共 \(chapters.count) 章"
+                }
+            }
         }
         .sheet(isPresented: $showChapterSheet) {
             ChapterListSheet(
@@ -353,7 +358,7 @@ struct BookDetailView: View {
     private func startCache(count: Int?) {
         guard let source = bookSource else { return }
         ensureInBookshelf()
-        BookCacheManager.shared.downloadChapters(
+        let started = BookCacheManager.shared.downloadChapters(
             bookUrl: book.bookUrl,
             bookName: book.name,
             chapters: chapters,
@@ -362,7 +367,7 @@ struct BookDetailView: View {
             count: count,
             modelContainer: modelContext.container
         )
-        statusMessage = "已开始后台离线缓存"
+        statusMessage = started ? "已开始后台离线缓存" : "已开启「仅 Wi-Fi 缓存」，当前非 Wi-Fi 网络已暂停下载"
     }
 
     private func clearBookCache() {

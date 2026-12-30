@@ -146,6 +146,7 @@ struct ChangeSourceSheet: View {
             let oldBookUrl = book.bookUrl
             let oldTitle = book.durChapterTitle ?? ""
             let oldIndex = book.durChapterIndex
+            let oldTotal = book.totalChapterNum
 
             let chapterActor = ChapterStoreActor(modelContainer: modelContext.container)
             await chapterActor.deleteChapters(bookUrl: oldBookUrl)
@@ -161,7 +162,7 @@ struct ChangeSourceSheet: View {
                 book.coverUrl = cover
             }
 
-            if let matched = Self.findBestMatchingChapter(oldTitle: oldTitle, oldIndex: oldIndex, oldTotal: book.totalChapterNum, in: newChapters) {
+            if let matched = Self.findBestMatchingChapter(oldTitle: oldTitle, oldIndex: oldIndex, oldTotal: oldTotal, in: newChapters) {
                 book.durChapterIndex = matched.index
                 book.durChapterTitle = matched.title
             } else {

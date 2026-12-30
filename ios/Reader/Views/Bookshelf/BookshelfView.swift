@@ -63,70 +63,68 @@ struct BookshelfView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            NeutralPageBackground()
-
-            VStack(spacing: 0) {
-                if isRefreshing || isImportingLocal {
-                    HStack(spacing: 8) {
-                        ProgressView().scaleEffect(0.8)
-                        Text(isImportingLocal ? "正在后台解析导入本地书籍…" : (refreshProgress.isEmpty ? "正在更新书架目录…" : refreshProgress))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 6)
+        VStack(spacing: 0) {
+            if isRefreshing || isImportingLocal {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.8)
+                    Text(isImportingLocal ? "正在后台解析导入本地书籍…" : (refreshProgress.isEmpty ? "正在更新书架目录…" : refreshProgress))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-
-                if BookCacheManager.shared.isDownloading {
-                    downloadBanner
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 8)
-                }
-
-                if allBooks.isEmpty {
-                    emptyStateView
-                } else {
-                    let books = filteredBooks
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 20) {
-                            if let spotlight = currentReadingBook {
-                                readingNowSpotlightCard(spotlight)
-                                    .padding(.horizontal, 16)
-                                    .padding(.top, 4)
-                            }
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                HIGSectionHeader(title: "书库", trailing: "\(books.count) 本")
-                                    .padding(.horizontal, 16)
-
-                                groupFilterBar
-
-                                if books.isEmpty {
-                                    Text("当前分组或搜索条件下暂无书籍")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .center)
-                                        .padding(.vertical, 40)
-                                } else if settings.bookshelfLayout == .grid {
-                                    gridContent(books)
-                                } else {
-                                    listContent(books)
-                                }
-                            }
-                        }
-                        .padding(.bottom, isBatchManaging ? 100 : 48)
-                    }
-                    .contentMargins(.bottom, 24, for: .scrollContent)
-                    .refreshable {
-                        await refreshBookshelfUpdates()
-                    }
-                    .onAppear {
-                        let covers = books.prefix(24).compactMap(\.displayCover)
-                        ImageCacheService.shared.prefetch(sources: covers, maxPixelSize: 320)
-                    }
-                }
+                .padding(.vertical, 6)
             }
 
+            if BookCacheManager.shared.isDownloading {
+                downloadBanner
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+
+            if allBooks.isEmpty {
+                emptyStateView
+            } else {
+                let books = filteredBooks
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        if let spotlight = currentReadingBook {
+                            readingNowSpotlightCard(spotlight)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 4)
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            HIGSectionHeader(title: "书库", trailing: "\(books.count) 本")
+                                .padding(.horizontal, 16)
+
+                            groupFilterBar
+
+                            if books.isEmpty {
+                                Text("当前分组或搜索条件下暂无书籍")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 40)
+                            } else if settings.bookshelfLayout == .grid {
+                                gridContent(books)
+                            } else {
+                                listContent(books)
+                            }
+                        }
+                    }
+                    .padding(.bottom, isBatchManaging ? 100 : 48)
+                }
+                .contentMargins(.bottom, 28, for: .scrollContent)
+                .refreshable {
+                    await refreshBookshelfUpdates()
+                }
+                .onAppear {
+                    let covers = books.prefix(24).compactMap(\.displayCover)
+                    ImageCacheService.shared.prefetch(sources: covers, maxPixelSize: 320)
+                }
+            }
+        }
+        .background(NeutralPageBackground())
+        .overlay(alignment: .bottom) {
             if isBatchManaging {
                 batchManagementBar
                     .padding(.horizontal, 16)
@@ -492,6 +490,7 @@ struct BookshelfView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(book.name)，作者 \(book.author)\(book.unreadChapterCount > 0 ? "，未读 \(book.unreadChapterCount) 章" : "")")
                 .contextMenu {
                     if !isBatchManaging { bookContextMenu(for: book) }
                 }
@@ -567,6 +566,7 @@ struct BookshelfView: View {
                     .contentSurfaceCard(cornerRadius: 18, padding: 12)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("\(book.name)，作者 \(book.author)\(book.unreadChapterCount > 0 ? "，未读 \(book.unreadChapterCount) 章" : "")")
                 .contextMenu {
                     if !isBatchManaging { bookContextMenu(for: book) }
                 }

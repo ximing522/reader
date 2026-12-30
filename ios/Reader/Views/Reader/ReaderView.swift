@@ -21,7 +21,10 @@ struct ReaderView: View {
     @State private var currentPurifiedContent: String = ""
     @State private var pages: [ReaderPage] = []
     @State private var currentPageIndex: Int = 0
-    @State private var viewportSize: CGSize = UIScreen.main.bounds.size
+    @State private var viewportSize: CGSize = CGSize(
+        width: UIScreen.main.bounds.width,
+        height: max(320, UIScreen.main.bounds.height - 96)
+    )
 
     // 后台分页、防竞态切章门禁、多章静默预加载与真正 LRU 预排版缓存（杜绝切章转圈与串章）
     @State private var chapterLoadTask: Task<Void, Never>? = nil
@@ -63,7 +66,7 @@ struct ReaderView: View {
     }
 
     private var effectiveLayoutSignature: String {
-        "\(settings.layoutSignature)|\(activeResolvedTheme.backgroundHex)|\(activeResolvedTheme.textHex)"
+        "\(settings.layoutSignature)|\(activeResolvedTheme.backgroundHex)|\(activeResolvedTheme.textHex)|\(Int(viewportSize.width))x\(Int(viewportSize.height))"
     }
 
     var body: some View {
@@ -209,6 +212,12 @@ struct ReaderView: View {
             prefetchedChapterCache.removeAll()
             scheduleRepaginate(debounceMs: 35)
         }
+        .onChange(of: settings.preloadChapterCount) { _, _ in
+            prefetchNextChapter(after: currentChapterIndex)
+        }
+        .onChange(of: tts.activeParagraphText) { _, spoken in
+            syncPageToTTSParagraph(spoken)
+        }
         .onChange(of: currentPageIndex) { _, _ in saveReadingProgress() }
         .sheet(isPresented: $showChapterList) {
             ChapterListSheet(
@@ -265,6 +274,7 @@ struct ReaderView: View {
                         }
                     }
             }
+            .appleBooksSheetStyle()
         }
         .alert("添加书签", isPresented: $showAddBookmarkAlert) {
             TextField("可选：添加阅读批注", text: $bookmarkNote)
@@ -284,52 +294,74 @@ struct ReaderView: View {
         case .scroll:
             let paragraphs = ContentPurifier.formatParagraphs(currentPurifiedContent, indentCount: settings.paragraphIndentCount)
                 .components(separatedBy: "\n")
-            ScrollView {
-                LazyVStack(alignment: settings.titleAlignment == 1 ? .center : .leading, spacing: CGFloat(settings.paragraphSpacing)) {
-                    if settings.titleAlignment != 2 {
-                        Text(currentChapter?.title ?? "")
-                            .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + settings.titleSizeDelta), weightLevel: 2))
-                            .foregroundStyle(theme.textColor)
-                            .frame(maxWidth: .infinity, alignment: settings.titleAlignment == 1 ? .center : .leading)
-                            .padding(.top, CGFloat(settings.marginTop + settings.titleTopSpacing))
-                            .padding(.bottom, CGFloat(max(0, settings.titleBottomSpacing - settings.paragraphSpacing)))
-                    }
-
-                    ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
-                        Text(para)
-                            .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize), weightLevel: settings.fontWeightLevel))
-                            .tracking(CGFloat(settings.letterSpacing))
-                            .foregroundStyle(theme.textColor)
-                            .lineSpacing(CGFloat(settings.lineSpacing))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-
-                    HStack(spacing: 14) {
-                        Button { goPreviousChapter() } label: {
-                            Label("上一章", systemImage: "chevron.left")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .liquidGlassCapsule(variant: .regular)
+            let activeTTSNeedle = tts.isSpeaking ? String(tts.activeParagraphText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20)) : ""
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: settings.titleAlignment == 1 ? .center : .leading, spacing: CGFloat(settings.paragraphSpacing)) {
+                        if settings.titleAlignment != 2 {
+                            Text(currentChapter?.title ?? "")
+                                .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize + settings.titleSizeDelta), weightLevel: 2))
+                                .foregroundStyle(theme.textColor)
+                                .frame(maxWidth: .infinity, alignment: settings.titleAlignment == 1 ? .center : .leading)
+                                .padding(.top, CGFloat(settings.marginTop + settings.titleTopSpacing))
+                                .padding(.bottom, CGFloat(max(0, settings.titleBottomSpacing - settings.paragraphSpacing)))
                         }
-                        .disabled(currentChapterIndex <= 0)
 
-                        Button { goNextChapter() } label: {
-                            Label("下一章", systemImage: "chevron.right")
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .liquidGlassCapsule(variant: .regular)
+                        ForEach(Array(paragraphs.enumerated()), id: \.offset) { idx, para in
+                            let isHighlighted = !activeTTSNeedle.isEmpty && para.contains(activeTTSNeedle)
+                            Text(para)
+                                .font(settings.fontFamily.swiftUIFont(size: CGFloat(settings.fontSize), weightLevel: settings.fontWeightLevel))
+                                .tracking(CGFloat(settings.letterSpacing))
+                                .foregroundStyle(theme.textColor)
+                                .lineSpacing(CGFloat(settings.lineSpacing))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, isHighlighted ? 4 : 0)
+                                .padding(.horizontal, isHighlighted ? 6 : 0)
+                                .background(
+                                    isHighlighted
+                                        ? Color.accentColor.opacity(0.16)
+                                        : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                                .textSelection(.enabled)
+                                .id(idx)
                         }
-                        .disabled(currentChapterIndex + 1 >= chapters.count)
+
+                        HStack(spacing: 14) {
+                            Button { goPreviousChapter() } label: {
+                                Label("上一章", systemImage: "chevron.left")
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .liquidGlassCapsule(variant: .regular)
+                            }
+                            .disabled(currentChapterIndex <= 0)
+
+                            Button { goNextChapter() } label: {
+                                Label("下一章", systemImage: "chevron.right")
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .liquidGlassCapsule(variant: .regular)
+                            }
+                            .disabled(currentChapterIndex + 1 >= chapters.count)
+                        }
+                        .padding(.vertical, 28)
                     }
-                    .padding(.vertical, 28)
+                    .padding(.leading, CGFloat(settings.marginLeft))
+                    .padding(.trailing, CGFloat(settings.marginRight))
+                    .padding(.bottom, CGFloat(settings.marginBottom))
                 }
-                .padding(.leading, CGFloat(settings.marginLeft))
-                .padding(.trailing, CGFloat(settings.marginRight))
-                .padding(.bottom, CGFloat(settings.marginBottom))
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.22)) { showHUD.toggle() }
+                }
+                .onChange(of: tts.activeParagraphText) { _, spoken in
+                    let needle = String(spoken.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+                    guard tts.isSpeaking, !needle.isEmpty,
+                          let hit = paragraphs.firstIndex(where: { $0.contains(needle) }) else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo(hit, anchor: .center)
+                    }
+                }
             }
 
         case .cover:
@@ -532,10 +564,10 @@ struct ReaderView: View {
                     label: tts.isSpeaking ? "停止听书" : "听书"
                 ) { toggleTTS() }
                 hudActionButton(
-                    icon: settings.isNightTheme ? "sun.max.fill" : "moon.fill",
-                    label: settings.isNightTheme ? "日间" : "夜间"
+                    icon: activeResolvedTheme.isDark ? "sun.max.fill" : "moon.fill",
+                    label: activeResolvedTheme.isDark ? "日间" : "夜间"
                 ) {
-                    settings.toggleNightMode()
+                    settings.toggleNightMode(currentlyDark: activeResolvedTheme.isDark)
                 }
                 Button {
                     showSettingsSheet = true
@@ -566,10 +598,11 @@ struct ReaderView: View {
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private var ttsFloatingBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Image(systemName: "waveform")
                 .foregroundStyle(Color.accentColor)
                 .symbolEffect(.variableColor.iterative, isActive: !tts.isPaused)
@@ -596,6 +629,18 @@ struct ReaderView: View {
             }
 
             Spacer()
+
+            Button {
+                cycleTTSSpeed()
+            } label: {
+                Text(String(format: "%.2fx", settings.ttsRate * 2))
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("切换听书倍速，当前 \(String(format: "%.2f", settings.ttsRate * 2)) 倍")
 
             Button { showTTSSettingsSheet = true } label: {
                 Image(systemName: "slider.horizontal.3").font(.subheadline)
@@ -1173,10 +1218,35 @@ struct ReaderView: View {
         tts.onChapterFinished = {
             if currentChapterIndex + 1 < chapters.count {
                 requestChapterLoad(at: currentChapterIndex + 1)
+            } else {
+                tts.stop()
+                showToast("已朗读至全书末尾")
             }
         }
         tts.onNextChapterRequested = { goNextChapter() }
         tts.onPreviousChapterRequested = { goPreviousChapter() }
+    }
+
+    /// 听读同步自动翻页：当朗读推进到后续页面时自动翻至高亮所在页
+    private func syncPageToTTSParagraph(_ spoken: String) {
+        guard tts.isSpeaking, settings.pageTurnMode != .scroll, !pages.isEmpty else { return }
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        let needle = String(trimmed.prefix(24))
+        if let hitIdx = pages.firstIndex(where: { $0.attributedText.string.contains(needle) }),
+           hitIdx != currentPageIndex {
+            currentPageIndex = hitIdx
+        }
+    }
+
+    private func cycleTTSSpeed() {
+        let presets: [Float] = [0.50, 0.625, 0.75, 0.875, 1.00]
+        if let next = presets.first(where: { $0 > settings.ttsRate + 0.02 }) {
+            settings.ttsRate = next
+        } else {
+            settings.ttsRate = presets[0]
+        }
+        showToast(String(format: "听书倍速 %.2fx（下一句生效）", settings.ttsRate * 2))
     }
 
     private func showToast(_ msg: String) {

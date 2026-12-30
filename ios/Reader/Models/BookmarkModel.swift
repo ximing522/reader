@@ -39,6 +39,7 @@ final class BookmarkRecord {
 
 struct LegadoBookmarkDTO: Codable {
     var time: Int64?
+    var bookUrl: String?
     var bookName: String
     var bookAuthor: String
     var chapterIndex: Int
@@ -49,6 +50,7 @@ struct LegadoBookmarkDTO: Codable {
 
     init(from record: BookmarkRecord) {
         self.time = Int64(record.createdAt.timeIntervalSince1970 * 1000)
+        self.bookUrl = record.bookUrl.isEmpty ? nil : record.bookUrl
         self.bookName = record.bookName
         self.bookAuthor = record.bookAuthor
         self.chapterIndex = record.chapterIndex

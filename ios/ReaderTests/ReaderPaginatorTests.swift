@@ -68,4 +68,44 @@ final class ReaderPaginatorTests: XCTestCase {
         XCTAssertEqual(ContentPurifier.formatParagraphs(raw, indentCount: 2), "　　第一段\n　　第二段")
         XCTAssertEqual(ContentPurifier.formatParagraphs(raw, indentCount: 4), "　　　　第一段\n　　　　第二段")
     }
+
+    func testPageMetricsConsistentAcrossMainstreamIPhonesAndMaxMargins() {
+        let viewports = [
+            CGSize(width: 375, height: 647), // iPhone SE 安全区
+            CGSize(width: 402, height: 778), // iPhone 17 安全区
+            CGSize(width: 440, height: 860)  // iPhone Pro Max 安全区
+        ]
+        for size in viewports {
+            let defaultMetrics = ReaderPageMetrics(viewportSize: size, config: makeConfig())
+            XCTAssertGreaterThanOrEqual(defaultMetrics.textHeight / size.height, 0.88)
+            XCTAssertLessThanOrEqual(defaultMetrics.headerReserve + defaultMetrics.footerReserve + defaultMetrics.textHeight, size.height)
+
+            let dividerConfig = ReaderTypographySnapshot(
+                fontFamilyRaw: ReaderFontFamily.system.rawValue,
+                fontWeightLevel: 0,
+                fontSize: 18,
+                lineSpacing: 8,
+                letterSpacing: 0,
+                paragraphSpacing: 12,
+                marginLeft: 32,
+                marginRight: 32,
+                marginTop: 48,
+                marginBottom: 48,
+                paragraphIndentCount: 2,
+                textJustified: true,
+                titleAlignment: 0,
+                titleSizeDelta: 5,
+                titleTopSpacing: 8,
+                titleBottomSpacing: 18,
+                showHeader: true,
+                showFooter: true,
+                showHeaderFooterDivider: true,
+                headerFooterFontSize: 14,
+                textHex: "#1D1D1F"
+            )
+            let maxMetrics = ReaderPageMetrics(viewportSize: size, config: dividerConfig)
+            XCTAssertLessThanOrEqual(maxMetrics.headerReserve + maxMetrics.footerReserve + maxMetrics.textHeight, size.height)
+            XCTAssertEqual(maxMetrics.textWidth, size.width - 64, accuracy: 0.5)
+        }
+    }
 }

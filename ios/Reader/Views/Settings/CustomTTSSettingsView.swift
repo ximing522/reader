@@ -1,11 +1,21 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
-/// 听书语音与自定义 HTTP TTS 配置页（支持系统语音语速/音调 + Legado 兼容 HTTP TTS 接口试听）
+/// 听书语音与自定义 HTTP TTS 配置页（支持系统语音语速/音调、睡眠定时 + Legado 兼容 HTTP TTS 接口试听与剪贴板导入）
 struct CustomTTSSettingsView: View {
     @State private var settings = AppSettings.shared
+    @State private var tts = TTSService.shared
     @State private var isTesting: Bool = false
     @State private var testStatus: String? = nil
+
+    private let quickSpeeds: [(label: String, rate: Float)] = [
+        ("0.8x", 0.40),
+        ("1.0x", 0.50),
+        ("1.25x", 0.625),
+        ("1.5x", 0.75),
+        ("2.0x", 1.00)
+    ]
 
     var body: some View {
         Form {
@@ -13,15 +23,31 @@ struct CustomTTSSettingsView: View {
                 Toggle("启用自定义 HTTP TTS 接口", isOn: $settings.customTTSEnabled)
             }
 
-            Section("语速与音调") {
+            Section("语速、音调与定时关闭") {
                 HStack {
                     Text("朗读倍速")
-                    Slider(value: $settings.ttsRate, in: 0.35...0.75, step: 0.02)
+                    Slider(value: $settings.ttsRate, in: 0.35...1.0, step: 0.025)
                     Text(String(format: "%.2fx", settings.ttsRate * 2))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, alignment: .trailing)
+                        .frame(width: 46, alignment: .trailing)
                 }
+
+                HStack(spacing: 8) {
+                    ForEach(quickSpeeds, id: \.label) { item in
+                        let selected = abs(settings.ttsRate - item.rate) < 0.02
+                        Button(item.label) {
+                            settings.ttsRate = item.rate
+                        }
+                        .font(.caption.weight(selected ? .bold : .medium).monospacedDigit())
+                        .foregroundStyle(selected ? .white : .primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(selected ? Color.accentColor : Color(.tertiarySystemFill), in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 2)
 
                 HStack {
                     Text("语音音调")
@@ -29,7 +55,24 @@ struct CustomTTSSettingsView: View {
                     Text(String(format: "%.2f", settings.ttsPitch))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, alignment: .trailing)
+                        .frame(width: 46, alignment: .trailing)
+                }
+
+                HStack {
+                    Text("定时关闭")
+                    Spacer()
+                    if let label = tts.sleepTimerLabel {
+                        Text("剩余 \(label)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Menu(tts.sleepTimerLabel == nil ? "未开启" : "更改") {
+                        Button("关闭定时") { tts.setSleepTimer(minutes: 0) }
+                        Button("15 分钟后关闭") { tts.setSleepTimer(minutes: 15) }
+                        Button("30 分钟后关闭") { tts.setSleepTimer(minutes: 30) }
+                        Button("45 分钟后关闭") { tts.setSleepTimer(minutes: 45) }
+                        Button("60 分钟后关闭") { tts.setSleepTimer(minutes: 60) }
+                    }
                 }
             }
 
@@ -69,6 +112,17 @@ struct CustomTTSSettingsView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .font(.footnote.monospaced())
+                    }
+
+                    Button {
+                        if let raw = UIPasteboard.general.string,
+                           let importedName = TTSService.importLegadoHttpTTS(from: raw) {
+                            testStatus = "已从剪贴板导入 Legado 语音规则「\(importedName)」"
+                        } else {
+                            testStatus = "剪贴板未识别到有效的 Legado HttpTTS JSON"
+                        }
+                    } label: {
+                        Label("从剪贴板导入 Legado HttpTTS JSON", systemImage: "doc.on.clipboard")
                     }
 
                     Button {

@@ -35,6 +35,88 @@ extension ReaderPageChromeConfig {
     }
 }
 
+/// 跨分页器与渲染器共享的单页精确几何度量（杜绝 TextKit 分页高度与 UIKit/SwiftUI 渲染高度不一致导致末尾裁切或底部留白过大）
+struct ReaderPageMetrics: Sendable, Equatable {
+    let marginLeft: CGFloat
+    let marginRight: CGFloat
+    let headerTopPad: CGFloat
+    let headerBottomGap: CGFloat
+    let noHeaderTopPad: CGFloat
+    let footerTopGap: CGFloat
+    let footerBottomPad: CGFloat
+    let noFooterBottomPad: CGFloat
+    let chromeLineHeight: CGFloat
+    let dividerSpacing: CGFloat
+    let dividerThickness: CGFloat
+    let headerReserve: CGFloat
+    let footerReserve: CGFloat
+    let textWidth: CGFloat
+    let textHeight: CGFloat
+
+    init(
+        viewportSize: CGSize,
+        marginLeft: CGFloat,
+        marginRight: CGFloat,
+        marginTop: CGFloat,
+        marginBottom: CGFloat,
+        showHeader: Bool,
+        showFooter: Bool,
+        showDivider: Bool,
+        headerFooterFontSize: CGFloat
+    ) {
+        self.marginLeft = marginLeft
+        self.marginRight = marginRight
+        self.headerTopPad = max(2, marginTop * 0.25)
+        self.headerBottomGap = max(4, marginTop * 0.35)
+        self.noHeaderTopPad = max(4, marginTop * 0.60)
+        self.footerTopGap = max(4, marginBottom * 0.35)
+        self.footerBottomPad = max(2, marginBottom * 0.25)
+        self.noFooterBottomPad = max(4, marginBottom * 0.60)
+        self.chromeLineHeight = ceil(max(headerFooterFontSize, 10) * 1.32)
+        self.dividerSpacing = 3
+        self.dividerThickness = 0.5
+
+        let dividerBlock: CGFloat = showDivider ? (dividerSpacing + dividerThickness) : 0
+        self.headerReserve = showHeader
+            ? (headerTopPad + chromeLineHeight + dividerBlock + headerBottomGap)
+            : noHeaderTopPad
+        self.footerReserve = showFooter
+            ? (footerTopGap + dividerBlock + chromeLineHeight + footerBottomPad)
+            : noFooterBottomPad
+
+        self.textWidth = max(120, viewportSize.width - marginLeft - marginRight)
+        self.textHeight = max(180, viewportSize.height - headerReserve - footerReserve - 2)
+    }
+
+    init(viewportSize: CGSize, config: ReaderTypographySnapshot) {
+        self.init(
+            viewportSize: viewportSize,
+            marginLeft: CGFloat(config.marginLeft),
+            marginRight: CGFloat(config.marginRight),
+            marginTop: CGFloat(config.marginTop),
+            marginBottom: CGFloat(config.marginBottom),
+            showHeader: config.showHeader,
+            showFooter: config.showFooter,
+            showDivider: config.showHeaderFooterDivider,
+            headerFooterFontSize: CGFloat(config.headerFooterFontSize)
+        )
+    }
+
+    init(viewportSize: CGSize, chrome: ReaderPageChromeConfig) {
+        self.init(
+            viewportSize: viewportSize,
+            marginLeft: chrome.marginLeft,
+            marginRight: chrome.marginRight,
+            marginTop: chrome.marginTop,
+            marginBottom: chrome.marginBottom,
+            showHeader: chrome.showHeader,
+            showFooter: chrome.showFooter,
+            showDivider: chrome.showHeaderFooterDivider,
+            headerFooterFontSize: chrome.headerFooterFontSize
+        )
+    }
+}
+
 /// 跨线程安全的排版参数快照（供后台线程执行 TextKit 分页，绝不阻塞主线程）
 struct ReaderTypographySnapshot: Sendable, Hashable {
     let fontFamilyRaw: String
@@ -55,33 +137,83 @@ struct ReaderTypographySnapshot: Sendable, Hashable {
     let titleBottomSpacing: Double
     let showHeader: Bool
     let showFooter: Bool
+    let showHeaderFooterDivider: Bool
     let headerFooterFontSize: Double
     let textHex: String
+
+    init(
+        fontFamilyRaw: String,
+        fontWeightLevel: Int,
+        fontSize: Double,
+        lineSpacing: Double,
+        letterSpacing: Double,
+        paragraphSpacing: Double,
+        marginLeft: Double,
+        marginRight: Double,
+        marginTop: Double,
+        marginBottom: Double,
+        paragraphIndentCount: Int,
+        textJustified: Bool,
+        titleAlignment: Int,
+        titleSizeDelta: Double,
+        titleTopSpacing: Double,
+        titleBottomSpacing: Double,
+        showHeader: Bool,
+        showFooter: Bool,
+        showHeaderFooterDivider: Bool = false,
+        headerFooterFontSize: Double,
+        textHex: String
+    ) {
+        self.fontFamilyRaw = fontFamilyRaw
+        self.fontWeightLevel = fontWeightLevel
+        self.fontSize = fontSize
+        self.lineSpacing = lineSpacing
+        self.letterSpacing = letterSpacing
+        self.paragraphSpacing = paragraphSpacing
+        self.marginLeft = marginLeft
+        self.marginRight = marginRight
+        self.marginTop = marginTop
+        self.marginBottom = marginBottom
+        self.paragraphIndentCount = paragraphIndentCount
+        self.textJustified = textJustified
+        self.titleAlignment = titleAlignment
+        self.titleSizeDelta = titleSizeDelta
+        self.titleTopSpacing = titleTopSpacing
+        self.titleBottomSpacing = titleBottomSpacing
+        self.showHeader = showHeader
+        self.showFooter = showFooter
+        self.showHeaderFooterDivider = showHeaderFooterDivider
+        self.headerFooterFontSize = headerFooterFontSize
+        self.textHex = textHex
+    }
 }
 
 extension ReaderTypographySnapshot {
     @MainActor
     init(from settings: AppSettings, resolvedTheme: ReaderTheme? = nil) {
-        self.fontFamilyRaw = settings.fontFamily.rawValue
-        self.fontWeightLevel = settings.fontWeightLevel
-        self.fontSize = settings.fontSize
-        self.lineSpacing = settings.lineSpacing
-        self.letterSpacing = settings.letterSpacing
-        self.paragraphSpacing = settings.paragraphSpacing
-        self.marginLeft = settings.marginLeft
-        self.marginRight = settings.marginRight
-        self.marginTop = settings.marginTop
-        self.marginBottom = settings.marginBottom
-        self.paragraphIndentCount = settings.paragraphIndentCount
-        self.textJustified = settings.textJustified
-        self.titleAlignment = settings.titleAlignment
-        self.titleSizeDelta = settings.titleSizeDelta
-        self.titleTopSpacing = settings.titleTopSpacing
-        self.titleBottomSpacing = settings.titleBottomSpacing
-        self.showHeader = settings.showHeader
-        self.showFooter = settings.showFooter
-        self.headerFooterFontSize = settings.headerFooterFontSize
-        self.textHex = (resolvedTheme ?? settings.activeTheme).textHex
+        self.init(
+            fontFamilyRaw: settings.fontFamily.rawValue,
+            fontWeightLevel: settings.fontWeightLevel,
+            fontSize: settings.fontSize,
+            lineSpacing: settings.lineSpacing,
+            letterSpacing: settings.letterSpacing,
+            paragraphSpacing: settings.paragraphSpacing,
+            marginLeft: settings.marginLeft,
+            marginRight: settings.marginRight,
+            marginTop: settings.marginTop,
+            marginBottom: settings.marginBottom,
+            paragraphIndentCount: settings.paragraphIndentCount,
+            textJustified: settings.textJustified,
+            titleAlignment: settings.titleAlignment,
+            titleSizeDelta: settings.titleSizeDelta,
+            titleTopSpacing: settings.titleTopSpacing,
+            titleBottomSpacing: settings.titleBottomSpacing,
+            showHeader: settings.showHeader,
+            showFooter: settings.showFooter,
+            showHeaderFooterDivider: settings.showHeaderFooterDivider,
+            headerFooterFontSize: settings.headerFooterFontSize,
+            textHex: (resolvedTheme ?? settings.activeTheme).textHex
+        )
     }
 }
 
@@ -115,19 +247,10 @@ enum ReaderPaginator {
         viewportSize: CGSize,
         config: ReaderTypographySnapshot
     ) -> [ReaderPage] {
-        let leftInset = CGFloat(config.marginLeft)
-        let rightInset = CGFloat(config.marginRight)
-        let topInset = CGFloat(config.marginTop)
-        let bottomInset = CGFloat(config.marginBottom)
-
-        // 适配全尺寸 iPhone（含 iPhone 17 动态岛安全区）：viewportSize 已是安全区内部高度，
-        // 严禁重复扣减安全区，按实际页眉/页脚与边距精确计算正文排版容器高度，使正文占比对齐 Apple Books（约 88~90%）
-        let chromeLineH = CGFloat(max(config.headerFooterFontSize, 10)) + 6
-        let headerReserve: CGFloat = config.showHeader ? (chromeLineH + max(4, topInset * 0.45)) : max(4, topInset * 0.6)
-        let footerReserve: CGFloat = config.showFooter ? (chromeLineH + max(4, bottomInset * 0.45)) : max(4, bottomInset * 0.6)
-        let textWidth = max(120, viewportSize.width - leftInset - rightInset)
-        let textHeight = max(200, viewportSize.height - headerReserve - footerReserve - 6)
-        let containerSize = CGSize(width: textWidth, height: textHeight)
+        // 适配全尺寸 iPhone（含 iPhone 17 动态岛安全区）：viewportSize 已是安全区内部尺寸，
+        // 与渲染层共享同一套 ReaderPageMetrics，确保不同页边距/分割线组合下绝不裁切末行、也不产生多余留白
+        let metrics = ReaderPageMetrics(viewportSize: viewportSize, config: config)
+        let containerSize = CGSize(width: metrics.textWidth, height: metrics.textHeight)
 
         let family = ReaderFontFamily(rawValue: config.fontFamilyRaw) ?? .system
         let textColor = UIColor(hex: config.textHex)
